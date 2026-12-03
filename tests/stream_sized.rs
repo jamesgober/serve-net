@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serve_net::testing::TestConnection;
 use serve_net::{
     ConnectionId, EndReason, Envelope, HttpReply, HttpRequest, HttpService, ListenerSpec, Observer,
     Outcome, Server,
@@ -196,6 +197,57 @@ fn test_sized_over_send_in_the_first_part_is_a_500() {
     let _ = server.drain(Duration::from_secs(2));
 }
 
+/// What a client can rely on once a sized reply fails after its head: the
+/// body is never complete and never holds a byte past the parts that were
+/// good (`good`). The cut is an abortive close, and a reset may drop bytes
+/// still queued on either side (macOS drops what the client has not read),
+/// so fewer may arrive, down to none of the head.
+fn cut_short(head: &str, body: &[u8], whole: bool, good: usize) {
+    let ok = "HTTP/1.1 200";
+    assert!(
+        head.starts_with(ok) || ok.starts_with(head),
+        "not the reply's head: {head}"
+    );
+    assert!(!whole, "a cut body never looks complete");
+    assert!(
+        body.len() <= good,
+        "{} bytes, more than the good parts",
+        body.len()
+    );
+}
+
+/// The bytes serve-net writes for `request`, with no socket to lose any.
+fn written(request: &str) -> (String, Vec<u8>, bool) {
+    let mut conn = TestConnection::new(Held(Arc::new(Files::default())));
+    let mut out = Vec::new();
+    conn.send_into(request.as_bytes(), &mut out);
+    let end = out
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("no head");
+    let head = String::from_utf8_lossy(&out[..end]).into_owned();
+    (head, out[end + 4..].to_vec(), conn.is_open())
+}
+
+#[test]
+fn test_sized_over_send_writes_nothing_of_the_part_that_went_over() {
+    // Parts of 4: 4, 8, then 12 > 10.
+    let (head, body, open) = written("GET /10/12/4 HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(
+        head.to_ascii_lowercase().contains("content-length: 10"),
+        "{head}"
+    );
+    assert_eq!(body, b"xxxxxxxx", "exactly the two good parts");
+    assert!(!open, "the connection is cut");
+}
+
+#[test]
+fn test_sized_under_send_writes_nothing_of_the_short_last_part() {
+    let (_head, body, open) = written("GET /10/6/4 HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert_eq!(body, b"xxxx", "exactly the good part");
+    assert!(!open);
+}
+
 #[test]
 fn test_sized_over_send_in_a_later_part_cuts_the_connection() {
     let (files, seen, server, addr) = serve();
@@ -203,9 +255,7 @@ fn test_sized_over_send_in_a_later_part_cuts_the_connection() {
     // Parts of 4: 4, 8, then 12 > 10.
     get(&mut s, "/10/12/4");
     let (head, body, whole) = read_sized(&mut s);
-    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    assert!(!whole, "a body past its length never looks complete");
-    assert_eq!(body.len(), 8, "nothing of the part that went over left");
+    cut_short(&head, &body, whole, 8);
     assert!(seen.wait_error("more than its length"));
     assert!(closed(&mut s), "the connection is not reused");
     assert_eq!(files.calls.load(Ordering::Relaxed), 3);
@@ -218,9 +268,7 @@ fn test_sized_under_send_cuts_the_connection() {
     let mut s = connect(addr);
     get(&mut s, "/10/6/4");
     let (head, body, whole) = read_sized(&mut s);
-    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    assert!(!whole);
-    assert_eq!(body.len(), 4, "the short last part did not leave");
+    cut_short(&head, &body, whole, 4);
     assert!(seen.wait_error("ended short of its length"));
     assert!(closed(&mut s));
     let _ = server.drain(Duration::from_secs(2));
