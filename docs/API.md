@@ -149,7 +149,7 @@ Every cost is a target on reference hardware. Numbers marked **[est.]** are esti
 |---|---|---|---|
 | (none) | always | the server, listeners, ingress, profiles, limits, hooks, snapshots, the engine and family traits | `0.3.0` |
 | `http1` | on | the HTTP family over http-net: `HttpService`, `HttpRequest`, `HttpReply`, `engine::Http1`, the Tier 1 functions `http` and `http_behind_proxy`, `testing` | `0.3.0` |
-| `fastcgi` | off | FastCGI over fcgi-net: `engine::FastCgi`, `fastcgi`, `Ingress::FastCgi` (implies the HTTP family types) | `0.10.0` |
+| `fastcgi` | off | FastCGI over fcgi-net: `engine::FastCgi`, `fastcgi`, `Ingress::FastCgi` (implies the HTTP family types) | `0.11.0` |
 | `ws` | off | WebSocket upgrades over ws-net: `UpgradeTarget::WebSocket`, `WebSocketTarget`, `WebSocketService`, `WebSocketConn`, `WsMessage`, `WsSendError`, the `ws_net` re-export (implies `http1`) | `0.6.0` |
 | `h2` | off | HTTP/2 over h2-net: ALPN `h2` under `EngineChoice::Http1OrH2ByAlpn` | `0.9.0`, on h2-net 0.3.1 |
 
@@ -308,7 +308,7 @@ A FastCGI responder for Apache (`mod_fcgid`, `mod_proxy_fcgi`) or nginx (`fastcg
 
 | Grade | Tier | Version | Feature |
 |---|---|---|---|
-| P1 | 1 | `0.10.0` | `fastcgi` |
+| P1 | 1 | `0.11.0` | `fastcgi` |
 
 Errors: `ServeError::Inherited` ("descriptor 0 is not a listening socket: the process was not started by a FastCGI process manager; use FastCgiListen::Tcp or Unix"), `ServeError::Bind`, `ServeError::Config` (`PublicBind`). `DescriptorZero` and `Unix` are Unix only (mod_fcgid on Windows uses named pipes, after `1.0.0`).
 
@@ -787,7 +787,7 @@ impl ListenerSpec {
     pub fn tcp<A: ToSocketAddrs>(name: &str, addr: A) -> Self;
     pub fn unix(name: &str, path: impl Into<PathBuf>) -> Self;                     // P1, 0.4.0
     pub fn inherited(name: &str) -> Self;                                           // P1, 0.4.0
-    pub fn fastcgi_descriptor_zero(name: &str) -> Self;                             // P1, 0.10.0, Unix
+    pub fn fastcgi_descriptor_zero(name: &str) -> Self;                             // P1, 0.11.0, Unix
     pub fn handed_off(name: &str, listener: net_io::ListenerHandle) -> Self;        // P0, 0.4.0
 }
 ```
@@ -915,7 +915,7 @@ pub enum Ingress {
     DirectTls,                                  // P0, 0.4.0: the same over TLS (net-io's TLS seam)
     Proxy(ProxySource),                         // behind a reverse proxy or load balancer
     Unix(UnixPeerTrust, Option<ProxySource>),   // P1, 0.4.0: None means the local peer is the client
-    FastCgi(FastCgiIngress),                    // P1, 0.10.0, feature fastcgi
+    FastCgi(FastCgiIngress),                    // P1, 0.11.0, feature fastcgi
 }
 impl Default for Ingress;   // Direct
 ```
@@ -932,7 +932,7 @@ How clients reach a listener, and therefore where the real client comes from. Ex
 
 | Grade | Tier | Version |
 |---|---|---|
-| P0 | 2 | `0.3.0` (`Direct`, `Proxy` with forwarded headers); `0.4.0` (`DirectTls`, `Proxy` with PROXY protocol, `Unix`); `0.10.0` (`FastCgi`) |
+| P0 | 2 | `0.3.0` (`Direct`, `Proxy` with forwarded headers); `0.4.0` (`DirectTls`, `Proxy` with PROXY protocol, `Unix`); `0.11.0` (`FastCgi`) |
 
 Errors (at `build`): `ForwardedOnDirect`, `TwoClientSources`, `PublicBind`, `TrustEmpty`, `TrustWildcard`, `TrustTooBroad`, `FastCgiTrust`, `TlsOnFastCgi`, `TlsWithoutAcceptor`, `PeerCredentialsUnavailable`.
 
@@ -1038,7 +1038,7 @@ impl FastCgiIngress {
 }
 ```
 
-The FastCGI ingress options. `REMOTE_ADDR` is believed only because only trusted front ends can connect (rule `FastCgiTrust` refuses an empty list on TCP). P1, Tier 2, `0.10.0`, feature `fastcgi`.
+The FastCGI ingress options. `REMOTE_ADDR` is believed only because only trusted front ends can connect (rule `FastCgiTrust` refuses an empty list on TCP). P1, Tier 2, `0.11.0`, feature `fastcgi`.
 
 ---
 
@@ -1249,7 +1249,7 @@ The compiled, immutable table, published through a [`Snapshot`](#snapshot) so a 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EngineChoice {
     #[default] Http1,
-    FastCgi,                                       // P1, 0.10.0
+    FastCgi,                                       // P1, 0.11.0
     Http1OrH2ByAlpn,                               // P1, 0.7.0 (h2 with feature h2)
     Custom { alpn: &'static [&'static str] },      // a family given to bind_family; ALPN ids it serves
 }
@@ -1466,6 +1466,7 @@ impl Reply<HttpFamily> {
     pub fn close(&mut self) -> &mut Self;                                        // end the connection after it
     pub fn retry_after(&mut self, after: Duration) -> &mut Self;
     pub fn stream(&mut self) -> ReplyStream<'_>;                                 // P2, 0.5.0
+    pub fn stream_sized(&mut self, len: u64) -> ReplyStream<'_>;                 // P2, 0.10.0: content-length, parts add up to len
 }
 impl fmt::Debug for Reply<HttpFamily>;                                           // set-cookie and credential values redacted
 
@@ -1473,6 +1474,7 @@ pub struct ReplyStream<'a> { /* the reply */ }
 impl ReplyStream<'_> {
     pub fn send(&mut self, bytes: &[u8]) -> &mut Self;   // copied; leaves when call returns
     pub fn sent(&self) -> u64;                           // bytes in earlier parts
+    pub fn remaining(&self) -> Option<u64>;              // 0.10.0: a sized stream's bytes left after this part
 }
 // From the generic Reply<F> (all families): defer(&mut self) -> ReplyToken<F>, see ReplyToken;
 // parts(&self) -> &HttpParts, to read the reply back.
@@ -2571,6 +2573,7 @@ pub trait Family: Send + Sync + 'static {
     fn respond_stream(&self, engine: &mut Self::Engine, parts: &mut Self::Parts, first: bool, last: bool,
         unix_secs: u64, out: &mut OutBuf) -> Result<u16, EngineError>;  // default: 500
     fn next_stream_part(&self, parts: &mut Self::Parts, wipe: bool);
+    fn reply_fault(&self, parts: &Self::Parts) -> Option<&'static str> { None } // 0.10.0: why respond_stream failed, for service_error
     fn reply_body<'p>(&self, parts: &'p Self::Parts) -> &'p [u8] { &[] } // 0.8.0: the body after what respond wrote, sent from the parts
     fn detach(&self, request: &Self::Request<'_>) -> Option<Box<dyn DetachedRequest<Self>>> where Self: Sized { None }
     fn upgrade_allowed(&self, head: &Self::Head<'_>, target: &UpgradeTarget)
@@ -2658,7 +2661,7 @@ The WebSocket side of a connection after an upgrade is ws-net's `Connection::ser
 
 ### `engine::H2`
 
-HTTP/2 over h2-net: one connection, many streams; each stream is an `HttpRequest` with its own `Envelope` (`RequestSeq` is the stream id) through the same `head`, admission, checkpoints, and service as an HTTP/1.1 request, and a deferred reply works per stream. h2-net runs the protocol and its budgets against HTTP/2 attacks; one that is crossed ends the connection as `EndReason::Abuse`. Settings come from the profile's limits. A refusal answers its own stream; the connection goes on. Cleartext HTTP/2 with prior knowledge behind a trusted proxy through `EngineChoice::Http1OrH2ByPreface`. Not yet: a streamed request body or a streamed reply over HTTP/2, and upgrades. P3, Tier 3, feature `h2`.
+HTTP/2 over h2-net: one connection, many streams; each stream is an `HttpRequest` with its own `Envelope` (`RequestSeq` is the stream id) through the same `head`, admission, checkpoints, and service as an HTTP/1.1 request, and a deferred reply works per stream. h2-net runs the protocol and its budgets against HTTP/2 attacks; one that is crossed ends the connection as `EndReason::Abuse`. Settings come from the profile's limits. A refusal answers its own stream; the connection goes on. Cleartext HTTP/2 with prior knowledge behind a trusted proxy through `EngineChoice::Http1OrH2ByPreface`. A streamed reply (`stream`, `stream_sized`; 0.10.0) is sent in DATA frames: the service is asked for the next part only once h2-net took the last one under the stream's and the connection's windows, so the client's reading paces the service; a sized stream carries `content-length` and ends with `END_STREAM`, and one whose parts do not add up is reset (`INTERNAL_ERROR`) while the connection goes on. A stream whose window stays shut for `write_stall` is reset (`CANCEL`). Not yet: a streamed request body over HTTP/2, and upgrades. P3, Tier 3, feature `h2`.
 
 ---
 

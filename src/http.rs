@@ -518,6 +518,12 @@ pub struct HttpParts {
     streaming: bool,
     /// Bytes of a streamed reply in earlier parts.
     sent: u64,
+    /// The length a streamed reply declared (`stream_sized`).
+    sized: Option<u64>,
+    /// The head of a streamed reply left with an earlier part.
+    head_sent: bool,
+    /// Why the last part failed, for the observer.
+    fault: Option<&'static str>,
     /// `respond` wrote a head that a body follows; serve-net sends the body
     /// from here (`Family::reply_body`).
     send_body: bool,
@@ -587,6 +593,7 @@ impl HttpParts {
     /// Keeps the stream open and drops the part already encoded.
     fn next_part(&mut self, wipe: bool) {
         self.sent += self.body.len() as u64;
+        self.head_sent = true;
         if wipe {
             crate::engine::wipe_bytes(&mut self.values);
             crate::engine::wipe_bytes(&mut self.body);
@@ -614,7 +621,33 @@ impl HttpParts {
         self.invalid = false;
         self.streaming = false;
         self.sent = 0;
+        self.sized = None;
+        self.head_sent = false;
+        self.fault = None;
         self.send_body = false;
+    }
+
+    /// Checks a sized stream's next part against its length before any of
+    /// it is written: more than the length fails at once; ending short fails
+    /// on the last part. Nothing of a failing part leaves, so the client
+    /// never sees a body that looks whole.
+    fn check_sized(&mut self, last: bool, head_only: bool) -> Result<(), EngineError> {
+        let Some(len) = self.sized else {
+            return Ok(());
+        };
+        let total = self.sent.saturating_add(self.body.len() as u64);
+        let fault = if total > len {
+            "a sized reply sent more than its length"
+        } else if last && total < len && !head_only {
+            "a sized reply ended short of its length"
+        } else {
+            return Ok(());
+        };
+        self.fault = Some(fault);
+        Err(EngineError {
+            kind: RefusalKind::Internal,
+            status: 500,
+        })
     }
 }
 
@@ -657,6 +690,14 @@ impl ReplyStream<'_> {
     #[must_use]
     pub fn sent(&self) -> u64 {
         self.parts.sent
+    }
+
+    /// For a sized stream ([`HttpReply::stream_sized`]), the bytes still to
+    /// send after this part; `None` for a chunked one.
+    #[must_use]
+    pub fn remaining(&self) -> Option<u64> {
+        let sent = self.parts.sent.saturating_add(self.parts.body.len() as u64);
+        self.parts.sized.map(|len| len.saturating_sub(sent))
     }
 }
 
@@ -704,6 +745,53 @@ impl Reply<HttpFamily> {
         ReplyStream {
             parts: &mut self.parts,
         }
+    }
+
+    /// Sends the reply in parts, like [`stream`](Self::stream), with a
+    /// declared length: the head carries `content-length: len` and no
+    /// chunked framing, so the client knows the size (a download's progress
+    /// bar) and the connection can be reused after it.
+    ///
+    /// The parts must add up to exactly `len`. A part that would go past it
+    /// fails the reply before any of that part is written, and a last part
+    /// ([`Outcome::Done`] or [`Outcome::Close`]) that leaves it short fails
+    /// it the same way. Either is reported to the observer as a
+    /// `service_error`, the connection is never reused, and the client sees
+    /// a body shorter than `len`: a 500 when nothing has left yet, otherwise
+    /// an abortive close. To a `HEAD` request the head is the whole reply
+    /// and the service is not called again.
+    ///
+    /// The length is fixed by the first part; later calls may use
+    /// `stream_sized` or `stream`, and the `len` they pass is ignored.
+    ///
+    /// Cost: one compare per part; nothing per byte.
+    ///
+    /// ```
+    /// use serve_net::Outcome;
+    /// const SIZE: u64 = 1 << 20;
+    /// const BLOCK: &[u8] = &[b'x'; 4096];
+    ///
+    /// struct Download;
+    ///
+    /// impl serve_net::HttpService for Download {
+    ///     fn call(
+    ///         &self,
+    ///         _req: &serve_net::HttpRequest<'_>,
+    ///         _env: &serve_net::Envelope,
+    ///         reply: &mut serve_net::HttpReply,
+    ///     ) -> Outcome {
+    ///         let mut stream = reply.stream_sized(SIZE);
+    ///         stream.send(BLOCK);
+    ///         if stream.remaining() == Some(0) { Outcome::Done } else { Outcome::More }
+    ///     }
+    /// }
+    /// # let _ = Download;
+    /// ```
+    pub fn stream_sized(&mut self, len: u64) -> ReplyStream<'_> {
+        if !self.parts.head_sent {
+            self.parts.sized = Some(len);
+        }
+        self.stream()
     }
 
     /// Sets the status (default 200).
@@ -944,13 +1032,27 @@ impl Family for HttpFamily {
     ) -> Result<u16, EngineError> {
         let mut status = 0;
         if first {
+            let head_only = engine
+                .conn
+                .request()
+                .is_some_and(|r| r.method() == Method::Head);
+            parts.check_sized(last, head_only)?;
             let (written, plan) = encode(engine, parts, true, unix_secs, out)?;
             status = written;
             if !matches!(plan, BodyPlan::Stream) {
-                // `HEAD`, or a status without a body: the head was the reply.
+                // A status without a body: the head was the reply.
                 parts.streaming = false;
                 return Ok(status);
             }
+            if head_only {
+                // `HEAD`: the head is the whole reply, and the service is
+                // not asked for parts the client would never see.
+                engine.conn.end_body(&mut out.bytes).map_err(engine_error)?;
+                parts.streaming = false;
+                return Ok(status);
+            }
+        } else {
+            parts.check_sized(last, false)?;
         }
         if !parts.body.is_empty() {
             engine
@@ -966,6 +1068,10 @@ impl Family for HttpFamily {
 
     fn next_stream_part(&self, parts: &mut HttpParts, wipe: bool) {
         parts.next_part(wipe);
+    }
+
+    fn reply_fault(&self, parts: &HttpParts) -> Option<&'static str> {
+        parts.fault
     }
 
     fn detach(&self, request: &HttpRequest<'_>) -> Option<Box<dyn DetachedRequest<Self>>> {
@@ -1024,6 +1130,8 @@ impl Family for HttpFamily {
             fields: parts.headers().collect(),
             body: parts.body(),
             streamed: parts.streaming,
+            sized: parts.sized,
+            sent: parts.sent,
             close: parts.close,
             retry_after: parts.retry_after,
             invalid: parts.invalid,
@@ -1072,13 +1180,15 @@ pub(crate) fn same_host(authority: &str, sni: &str) -> bool {
     !host.is_empty() && host.eq_ignore_ascii_case(sni)
 }
 
-/// Writes the reply's head. A streamed reply's part (`chunked`) writes its
-/// body too; a whole reply's body is sent from the parts by serve-net
-/// (`Family::reply_body`), so it is never copied into the connection's buffer.
+/// Writes the reply's head. A streamed reply (`streamed`) is framed by its
+/// declared length or chunked, and its parts follow through
+/// `respond_stream`; a whole reply's body is sent from the parts by
+/// serve-net (`Family::reply_body`), so it is never copied into the
+/// connection's buffer.
 fn encode(
     engine: &mut Http1,
     parts: &HttpParts,
-    chunked: bool,
+    streamed: bool,
     unix_secs: u64,
     out: &mut OutBuf,
 ) -> Result<(u16, BodyPlan), EngineError> {
@@ -1110,8 +1220,10 @@ fn encode(
         Some(b) => b,
         None => &parts.body,
     };
-    let outgoing = if chunked {
-        OutgoingBody::Chunked
+    let outgoing = if streamed {
+        parts
+            .sized
+            .map_or(OutgoingBody::Chunked, OutgoingBody::Length)
     } else if body.is_empty() {
         OutgoingBody::Empty
     } else {
@@ -1122,12 +1234,7 @@ fn encode(
     let date = engine.dates.update(unix_secs);
     let start = out.len();
     match engine.conn.write_head(&head, Some(date), out) {
-        Ok(plan) => {
-            if chunked && matches!(plan, BodyPlan::Raw) {
-                out.push(body);
-            }
-            Ok((status, plan))
-        }
+        Ok(plan) => Ok((status, plan)),
         Err(e) => {
             out.bytes.truncate(start);
             let mut err = engine_error(e);

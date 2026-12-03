@@ -463,6 +463,13 @@ pub trait Family: Send + Sync + 'static {
     fn next_stream_part(&self, parts: &mut Self::Parts, wipe: bool) {
         self.clear_parts(parts, wipe);
     }
+    /// Why the last [`respond_stream`](Family::respond_stream) failed, when
+    /// the family knows better than "could not be encoded": for the
+    /// observer's `service_error`.
+    fn reply_fault(&self, parts: &Self::Parts) -> Option<&'static str> {
+        let _ = parts;
+        None
+    }
     /// An owned copy of a request, for a service that runs on another thread;
     /// `None` keeps the service on the worker.
     fn detach(&self, request: &Self::Request<'_>) -> Option<Box<dyn DetachedRequest<Self>>>
@@ -536,6 +543,10 @@ pub struct H2Reply<'p> {
     pub body: &'p [u8],
     /// The service started a streamed reply.
     pub streamed: bool,
+    /// The length a streamed reply declared (`stream_sized`).
+    pub sized: Option<u64>,
+    /// Bytes of a streamed reply sent in earlier parts.
+    pub sent: u64,
     /// The service asked for the connection to close after this reply.
     pub close: bool,
     /// `Retry-After`, in seconds.

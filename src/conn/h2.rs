@@ -21,9 +21,9 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use h2_net::ErrorCode;
-    use h2_net::conn::{Config, ConnError, Event, ServerConn};
+    use h2_net::conn::{Config, ConnError, Event, SendError, ServerConn};
     use h2_net::frame::StreamId;
-    use http_net::OwnedRequestHead;
+    use http_net::{Method, OwnedRequestHead};
 
     use super::super::exchange::{self, Admission, Exchange, Gate, Start};
     use super::super::{Conn, Io, Phase, State, Step, Timeout};
@@ -58,6 +58,10 @@ mod imp {
         phase: Phase2,
         /// The peer sent `END_STREAM`.
         peer_ended: bool,
+        /// The reply is streamed: its parts come from more than one call.
+        streamed: bool,
+        /// The part being sent is the reply's last.
+        last: bool,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,8 +70,33 @@ mod imp {
         Reading,
         /// Waiting for a deferred reply.
         Parked { until: Instant },
-        /// The head left; `sent` bytes of the body went out.
-        Sending { sent: usize },
+        /// The head left; `sent` bytes of the body (or of a streamed
+        /// reply's current part) went out. A stream whose windows stay shut
+        /// past `stall` is reset.
+        Sending { sent: usize, stall: Instant },
+        /// A streamed reply's part was all taken: the service owes the next.
+        Next,
+    }
+
+    /// Why a sized stream's next part may not leave: more than the declared
+    /// length, or a last part that leaves it short. `None` for a chunked
+    /// stream, or one that adds up.
+    fn sized_fault(
+        sized: Option<u64>,
+        sent: u64,
+        part: usize,
+        last: bool,
+        head_only: bool,
+    ) -> Option<&'static str> {
+        let len = sized?;
+        let total = sent.saturating_add(part as u64);
+        if total > len {
+            Some("a sized reply sent more than its length")
+        } else if last && total < len && !head_only {
+            Some("a sized reply ended short of its length")
+        } else {
+            None
+        }
     }
 
     impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
@@ -343,6 +372,8 @@ mod imp {
                 policy: default_policy,
                 phase: Phase2::Reading,
                 peer_ended: end_stream,
+                streamed: false,
+                last: false,
             };
             let _ = link.streams.insert(id, st);
             match admission {
@@ -425,36 +456,10 @@ mod imp {
                     return;
                 }
             }
-            let (connection, wipe) = (self.connection, self.wipe);
-            st.ex
-                .ready_reply(shared, || io.waker(), connection, wipe, false);
-            let listener = self
-                .tables
-                .listeners
-                .get(self.listener)
-                .and_then(Option::as_ref);
-            let cx = HeadContext {
-                client: &self.client,
-                proxy: listener.and_then(|l| l.proxy.as_ref()),
-                declared_scheme: listener.map_or(Scheme::Http, |l| l.declared_scheme),
-                resolved: Some(st.ex.env.client),
-                proxy_facts: self.proxy_facts.as_deref(),
-                tls: self.tls.as_deref(),
-                sni_check: listener.is_none_or(|l| l.sni_check),
-            };
-            let discard = matches!(st.policy, BodyPolicy::Discard { .. });
-            let called = match shared.family.h2_head(st.head.view(), &cx) {
-                Some(Ok((fhead, _))) => {
-                    let body: &[u8] = if discard { &[] } else { &st.ex.body };
-                    let request = shared.family.request(fhead, body);
-                    Some(exchange::call(
-                        shared,
-                        &request,
-                        &st.ex.env,
-                        &mut st.ex.reply,
-                    ))
-                }
-                _ => None,
+            let called = self.h2_call(io, link, id, false);
+            let shared = &*self.shared;
+            let Some(st) = link.streams.get_mut(&id) else {
+                return;
             };
             let Some(called) = called else {
                 st.ex.reply.link = None;
@@ -568,13 +573,169 @@ mod imp {
                         RequestEnd::Refused(RefusalKind::Internal),
                     );
                 }
-                outcome => self.h2_respond(io, link, id, outcome == Outcome::Close),
+                outcome => self.h2_respond(io, link, id, outcome),
             }
         }
 
+        /// Runs the service for a stream: its first call, or (`streaming`)
+        /// the call for a streamed reply's next part, which stays on the
+        /// worker. `None` when the family has no HTTP/2 view of the head.
+        fn h2_call<I: Io>(
+            &mut self,
+            io: &mut I,
+            link: &mut H2Link<F>,
+            id: u32,
+            streaming: bool,
+        ) -> Option<exchange::Called> {
+            let shared = &*self.shared;
+            let st = link.streams.get_mut(&id)?;
+            let (connection, wipe) = (self.connection, self.wipe);
+            st.ex
+                .ready_reply(shared, || io.waker(), connection, wipe, streaming);
+            let job = if streaming {
+                st.ex.reply.job.take()
+            } else {
+                None
+            };
+            let listener = self
+                .tables
+                .listeners
+                .get(self.listener)
+                .and_then(Option::as_ref);
+            let cx = HeadContext {
+                client: &self.client,
+                proxy: listener.and_then(|l| l.proxy.as_ref()),
+                declared_scheme: listener.map_or(Scheme::Http, |l| l.declared_scheme),
+                resolved: Some(st.ex.env.client),
+                proxy_facts: self.proxy_facts.as_deref(),
+                tls: self.tls.as_deref(),
+                sni_check: listener.is_none_or(|l| l.sni_check),
+            };
+            let discard = matches!(st.policy, BodyPolicy::Discard { .. });
+            let called = match shared.family.h2_head(st.head.view(), &cx) {
+                Some(Ok((fhead, _))) => {
+                    let body: &[u8] = if discard { &[] } else { &st.ex.body };
+                    let request = shared.family.request(fhead, body);
+                    Some(exchange::call(
+                        shared,
+                        &request,
+                        &st.ex.env,
+                        &mut st.ex.reply,
+                    ))
+                }
+                _ => None,
+            };
+            if job.is_some() {
+                st.ex.reply.job = job;
+            }
+            called
+        }
+
+        /// Asks the service for a streamed reply's next part, once the last
+        /// part was all taken: the windows are the backpressure, so a client
+        /// that reads slowly holds the service back and not memory.
+        fn h2_next_part<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>, id: u32) {
+            let _ = self.checkpoint();
+            let called = self.h2_call(io, link, id, true);
+            let Some(st) = link.streams.get_mut(&id) else {
+                return;
+            };
+            let fault = match &called {
+                None => Some((
+                    "a reply part could not be encoded",
+                    RequestEnd::Refused(RefusalKind::Internal),
+                )),
+                Some(c) if c.panicked => Some(("the service panicked", RequestEnd::ServicePanic)),
+                Some(c) if st.ex.reply.deferred || c.outcome == Outcome::Deferred => Some((
+                    "a streamed reply was deferred",
+                    RequestEnd::Refused(RefusalKind::Internal),
+                )),
+                Some(_) => None,
+            };
+            if let Some((why, end)) = fault {
+                st.ex.reply.link = None;
+                self.shared.observer.service_error(&st.ex.env, why);
+                self.h2_cancel_deferred(link, id);
+                self.h2_abort_stream(link, id, ErrorCode::INTERNAL_ERROR, end);
+                return;
+            }
+            let outcome = called.map_or(Outcome::Close, |c| c.outcome);
+            self.h2_part(io, link, id, outcome);
+        }
+
+        /// A streamed reply's later part: the checkpoint, the length check,
+        /// then as much as the windows take.
+        fn h2_part<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>, id: u32, outcome: Outcome) {
+            let last = outcome != Outcome::More;
+            let Some(st) = link.streams.get(&id) else {
+                return;
+            };
+            match self
+                .shared
+                .checkpoint
+                .check(&st.ex.env, CheckpointAt::BeforeReply)
+            {
+                Verdict::Pass => {}
+                Verdict::Deny { .. } => {
+                    // The head is out: no refusal can follow it.
+                    self.h2_abort_stream(link, id, ErrorCode::CANCEL, RequestEnd::Denied);
+                    return;
+                }
+                Verdict::Kill => {
+                    self.h2_kill(link);
+                    return;
+                }
+            }
+            let shared = &*self.shared;
+            let Some(reply) = shared.family.h2_reply(&st.ex.reply.parts) else {
+                return;
+            };
+            if let Some(why) = sized_fault(reply.sized, reply.sent, reply.body.len(), last, false) {
+                shared.observer.service_error(&st.ex.env, why);
+                self.h2_abort_stream(
+                    link,
+                    id,
+                    ErrorCode::INTERNAL_ERROR,
+                    RequestEnd::Refused(RefusalKind::Internal),
+                );
+                return;
+            }
+            let now = io.now();
+            let stall = now + self.limits().write_stall;
+            if let Some(st) = link.streams.get_mut(&id) {
+                st.phase = Phase2::Sending { sent: 0, stall };
+                st.last = last;
+            }
+            if last && outcome == Outcome::Close && !link.shutting_down {
+                link.conn.shutdown();
+                link.shutting_down = true;
+                self.end.get_or_insert(EndReason::ServiceClosed);
+            }
+            self.h2_send_body(link, id, now);
+        }
+
+        /// Resets one stream whose head already left; the connection goes on.
+        fn h2_abort_stream(
+            &mut self,
+            link: &mut H2Link<F>,
+            id: u32,
+            code: ErrorCode,
+            end: RequestEnd,
+        ) {
+            link.conn.reset(StreamId::masked(id), code);
+            self.h2_end_stream(link, id, end);
+        }
+
         /// Writes the reply the service built: the head, then as much of the
-        /// body as the windows allow.
-        fn h2_respond<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>, id: u32, close: bool) {
+        /// body (or of a streamed reply's first part) as the windows allow.
+        fn h2_respond<I: Io>(
+            &mut self,
+            io: &mut I,
+            link: &mut H2Link<F>,
+            id: u32,
+            outcome: Outcome,
+        ) {
+            let last = outcome != Outcome::More;
             let Some(st) = link.streams.get(&id) else {
                 return;
             };
@@ -606,12 +767,23 @@ mod imp {
             let Some(reply) = shared.family.h2_reply(&st.ex.reply.parts) else {
                 return;
             };
-            if reply.invalid || reply.streamed {
-                let why = if reply.invalid {
-                    "reply could not be encoded"
-                } else {
-                    "a streamed reply over HTTP/2 is not supported yet"
-                };
+            // h2-net ends these with the head and sends no body.
+            let head_only =
+                st.head.view().method() == Method::Head || matches!(reply.status, 204 | 304);
+            let framed = reply
+                .fields
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("content-length"));
+            let fault = if reply.invalid || (reply.streamed && framed) {
+                Some("reply could not be encoded")
+            } else if !reply.streamed && !last {
+                Some("More returned with nothing left to wait for")
+            } else if reply.streamed {
+                sized_fault(reply.sized, reply.sent, reply.body.len(), last, head_only)
+            } else {
+                None
+            };
+            if let Some(why) = fault {
                 shared.observer.service_error(&st.ex.env, why);
                 self.h2_refuse(
                     io,
@@ -635,19 +807,25 @@ mod imp {
                 fields.push(("retry-after", r.as_bytes()));
             }
             let body_len = reply.body.len();
-            let len = body_len.to_string();
-            // A HEAD reply keeps its content-length; h2-net ends it with the
-            // head and sends no body.
-            if !fields
-                .iter()
-                .any(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-            {
+            // A HEAD reply keeps its content-length. A streamed reply has one
+            // only when sized; h2-net then holds the body to it as well.
+            let len = if reply.streamed {
+                reply.sized.map(|n| n.to_string())
+            } else {
+                (!framed).then(|| body_len.to_string())
+            };
+            if let Some(len) = &len {
                 fields.push(("content-length", len.as_bytes()));
             }
             let status = reply.status;
-            let close = close || reply.close;
+            let streamed = reply.streamed;
+            let close = outcome == Outcome::Close || reply.close;
             let stream = StreamId::masked(id);
-            let ended = body_len == 0;
+            let ended = if streamed {
+                head_only || (last && body_len == 0)
+            } else {
+                body_len == 0
+            };
             if link
                 .conn
                 .send_headers(stream, status, &fields, ended)
@@ -656,29 +834,44 @@ mod imp {
                 self.h2_end_stream(link, id, RequestEnd::Refused(RefusalKind::Internal));
                 return;
             }
+            let now = io.now();
+            let stall = now + self.limits().write_stall;
             if let Some(st) = link.streams.get_mut(&id) {
                 if let Some(r) = st.ex.request.as_mut() {
                     r.status = Some(status);
-                    r.bytes_out = body_len as u64;
+                    if !streamed {
+                        r.bytes_out = body_len as u64;
+                    }
                 }
-                st.phase = Phase2::Sending { sent: 0 };
+                st.phase = Phase2::Sending { sent: 0, stall };
+                st.streamed = streamed;
+                st.last = last || head_only;
             }
-            if close && !link.shutting_down {
+            if close && last && !link.shutting_down {
                 link.conn.shutdown();
                 link.shutting_down = true;
                 self.end.get_or_insert(EndReason::ServiceClosed);
             }
-            self.h2_send_body(link, id);
+            if streamed && ended {
+                // `HEAD`, a bodiless status, or an empty last part: the head
+                // was the reply, and the service is not called again.
+                self.h2_end_stream(link, id, RequestEnd::Replied);
+                return;
+            }
+            self.h2_send_body(link, id, now);
         }
 
-        /// Sends what the windows allow of a reply's body; ends the request
-        /// once all of it is out.
-        fn h2_send_body(&mut self, link: &mut H2Link<F>, id: u32) {
+        /// Sends what the windows allow of a reply's body, or of a streamed
+        /// reply's current part. A whole reply, or a last part, ends the
+        /// request once all of it is out; any other part leaves the stream
+        /// waiting for the service's next ([`Phase2::Next`]).
+        fn h2_send_body(&mut self, link: &mut H2Link<F>, id: u32, now: Instant) {
             let shared = &*self.shared;
+            let write_stall = self.limits().write_stall;
             let Some(st) = link.streams.get_mut(&id) else {
                 return;
             };
-            let Phase2::Sending { sent } = st.phase else {
+            let Phase2::Sending { sent, stall } = st.phase else {
                 return;
             };
             let Some(reply) = shared.family.h2_reply(&st.ex.reply.parts) else {
@@ -686,33 +879,79 @@ mod imp {
             };
             let body = reply.body;
             let stream = StreamId::masked(id);
-            let done = if body.is_empty() {
-                true
+            let end = !st.streamed || st.last;
+            let rest = body.get(sent..).unwrap_or_default();
+            let taken = if !st.streamed && body.is_empty() {
+                // The head ended the stream.
+                Ok(true)
+            } else if rest.is_empty() && !end {
+                Ok(true)
             } else {
-                let rest = body.get(sent..).unwrap_or_default();
-                match link.conn.send_data(stream, rest, true) {
+                match link.conn.send_data(stream, rest, end) {
                     Ok(n) => {
-                        st.phase = Phase2::Sending { sent: sent + n };
-                        n == rest.len()
+                        let stall = if n > 0 { now + write_stall } else { stall };
+                        st.phase = Phase2::Sending {
+                            sent: sent + n,
+                            stall,
+                        };
+                        Ok(n == rest.len())
                     }
-                    Err(_) => true,
+                    Err(e) => Err(e),
                 }
             };
-            if done {
-                self.h2_end_stream(link, id, RequestEnd::Replied);
+            match taken {
+                Ok(false) => {}
+                Ok(true) => {
+                    if st.streamed {
+                        if let Some(r) = st.ex.request.as_mut() {
+                            r.bytes_out = r.bytes_out.saturating_add(body.len() as u64);
+                        }
+                    }
+                    if end {
+                        self.h2_end_stream(link, id, RequestEnd::Replied);
+                    } else {
+                        st.phase = Phase2::Next;
+                    }
+                }
+                // A whole reply's stream that went away: nothing more to do.
+                Err(_) if !st.streamed => self.h2_end_stream(link, id, RequestEnd::Replied),
+                Err(SendError::Body) => {
+                    // h2-net's own check of the declared length; serve-net's
+                    // runs first, so this is a second line.
+                    shared
+                        .observer
+                        .service_error(&st.ex.env, "a sized reply did not match its length");
+                    self.h2_abort_stream(
+                        link,
+                        id,
+                        ErrorCode::INTERNAL_ERROR,
+                        RequestEnd::Refused(RefusalKind::Internal),
+                    );
+                }
+                Err(_) => self.h2_end_stream(link, id, RequestEnd::PeerGone),
             }
         }
 
-        /// Continues every reply waiting for window or output room.
-        fn h2_resume_sending<I: Io>(&mut self, _io: &mut I, link: &mut H2Link<F>) {
-            let waiting: Vec<u32> = link
+        /// Continues every reply waiting for window or output room, and asks
+        /// for one more part of every streamed reply whose last part was all
+        /// taken: one call per stream per pass, so no stream starves the rest.
+        fn h2_resume_sending<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>) {
+            let now = io.now();
+            let waiting: Vec<(u32, bool)> = link
                 .streams
                 .iter()
-                .filter(|(_, s)| matches!(s.phase, Phase2::Sending { .. }))
-                .map(|(id, _)| *id)
+                .filter_map(|(id, s)| match s.phase {
+                    Phase2::Sending { .. } => Some((*id, false)),
+                    Phase2::Next => Some((*id, true)),
+                    _ => None,
+                })
                 .collect();
-            for id in waiting {
-                self.h2_send_body(link, id);
+            for (id, next) in waiting {
+                if next {
+                    self.h2_next_part(io, link, id);
+                } else {
+                    self.h2_send_body(link, id, now);
+                }
             }
         }
 
@@ -877,6 +1116,7 @@ mod imp {
             let mut deadline: Option<Instant> = None;
             let mut reading = false;
             let mut parked = false;
+            let mut owed = false;
             for st in link.streams.values() {
                 let at = match st.phase {
                     Phase2::Reading => {
@@ -887,7 +1127,11 @@ mod imp {
                         parked = true;
                         Some(until)
                     }
-                    Phase2::Sending { .. } => None,
+                    Phase2::Sending { stall, .. } => Some(stall),
+                    Phase2::Next => {
+                        owed = true;
+                        None
+                    }
                 };
                 if let Some(at) = at {
                     deadline = Some(deadline.map_or(at, |d| d.min(at)));
@@ -906,7 +1150,13 @@ mod imp {
                 None
             });
             io.set_exchange_deadline(deadline);
-            if pending { Step::Write } else { Step::Read }
+            // A part the service owes is made once the output is with the
+            // transport, as HTTP/1.1 does: a step of its own.
+            if pending || owed {
+                Step::Write
+            } else {
+                Step::Read
+            }
         }
 
         /// A deferred reply arrived for this connection.
@@ -969,7 +1219,8 @@ mod imp {
                 Some((parts, close)) => {
                     let mut old = core::mem::replace(&mut st.ex.reply.parts, parts);
                     self.shared.family.clear_parts(&mut old, self.wipe);
-                    self.h2_respond(io, link, id, close);
+                    let outcome = if close { Outcome::Close } else { Outcome::Done };
+                    self.h2_respond(io, link, id, outcome);
                 }
                 None => {
                     self.end.get_or_insert(EndReason::ReplyDropped);
@@ -996,6 +1247,7 @@ mod imp {
                     .filter_map(|(id, s)| match s.phase {
                         Phase2::Reading if s.ex.env.deadline <= now => Some((*id, s.phase)),
                         Phase2::Parked { until } if until <= now => Some((*id, s.phase)),
+                        Phase2::Sending { stall, .. } if stall <= now => Some((*id, s.phase)),
                         _ => None,
                     })
                     .collect();
@@ -1010,6 +1262,11 @@ mod imp {
                             None,
                             RequestEnd::TimedOut,
                         ),
+                        // The client kept the stream's window shut for
+                        // `write_stall`: the reply cannot finish.
+                        Phase2::Sending { .. } => {
+                            this.h2_abort_stream(link, id, ErrorCode::CANCEL, RequestEnd::TimedOut)
+                        }
                         _ => {
                             this.h2_cancel_deferred(link, id);
                             this.h2_refuse(

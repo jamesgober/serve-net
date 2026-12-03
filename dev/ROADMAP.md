@@ -171,7 +171,13 @@ A minor version because http-net 0.10 changes what serve-net re-exports; the bet
 - [x] `WsSender::close`: a WebSocket closed from any thread with the close handshake (D-122).
 - [x] A request's state in an exchange record (D-119); http-net 0.10 (D-118).
 
-## v0.10.0 - Beta
+## v0.10.0 - Streams
+Sized streamed replies and streamed replies over HTTP/2, which web-net's `Body::from_reader` needs for downloads; the beta moves to 0.11.0 (D-125).
+- [x] `stream_sized(len)`: `content-length` framing, each part checked against the length before it is written, a failure reported and the connection never reused (HTTP/1.1) or the stream reset (HTTP/2); `HEAD` gets the head only (D-124). `tests/stream_sized.rs`.
+- [x] Streamed replies over HTTP/2, paced by the flow-control windows; a stream whose window stays shut past `write_stall` is reset (D-124). `tests/h2_stream.rs`.
+- [x] 64 streams of 100 MB at once hold flat memory over HTTP/1.1 and HTTP/2 (`tests/stream_memory.rs`, ignored; run optimized).
+
+## v0.11.0 - Beta
 Exit: a production site served for two weeks without a serve-net defect; no API change needed by the first real wrapper that is not already made; no API change across two beta releases; every document complete.
 - Moved from 0.8 (D-112), with 0.8's reasons. When fcgi-net is published: FastCGI on Linux and macOS first (`fastcgi`, `FastCgiListen`, `FastCgiIngress`, `Ingress::FastCgi`, `engine::FastCgi`, `ListenerSpec::fastcgi_descriptor_zero`, T-19, the `fastcgi_mapping` fuzz target, the T-19 attack test, `mod_proxy_fcgi`, nginx `fastcgi_pass`, `mod_fcgid` descriptor 0). Windows waits for the decision on a Windows FastCGI deployment.
 - Moved from 0.8 (D-112): a real application wrapper built on serve-net's hooks.
@@ -187,12 +193,14 @@ h2-net reached 0.3, so HTTP/2 comes before 1.0 as a minor version.
 - [x] End-to-end tests over TLS on both drivers, rapid reset included.
 - [x] On a published h2-net: 0.3.1, the first on crates.io (2026-11-20).
 - [x] Released in 0.9.0 (2026-11-20).
-- [ ] A streamed request body and a streamed reply over HTTP/2.
+- [x] A streamed reply over HTTP/2 (0.10.0, D-124).
+- [ ] A streamed request body over HTTP/2.
+- [ ] h2-net counts a `WINDOW_UPDATE` for a stream that just closed against its control-frame budget. RFC 9113 lets a client send one after the stream ended, and a client that gives window back for every DATA frame on many streams at once was ended with `ENHANCE_YOUR_CALM` when the streams finished (found by `tests/stream_memory.rs` before its client batched as browsers and nghttp2 do). The fix belongs in h2-net (exempt updates for recently closed streams, which it already remembers for resets); it waits for the next h2-net release because clients in use batch their updates and none has been seen to trip it.
 - [x] Prior-knowledge cleartext HTTP/2 behind a trusted proxy: `EngineChoice::Http1OrH2ByPreface`, refused elsewhere by validation (D-121).
 - [ ] Priority signals (RFC 9218) used by the order replies are written in.
 - [ ] WebSocket over HTTP/2 (RFC 8441).
 
-## v0.10.x - Pre-1.0 polish (before any 1.0 release candidate)
+## v0.11.x - Pre-1.0 polish (before any 1.0 release candidate)
 James's standing rule (2026-10-29): "make sure to go back and fix any issues / perf tune / etc before we get close to release." Nothing accepted during the 0.x series becomes final silently: each item below is fixed, measured, or written into the 1.0 readiness note for James with the reason it stays.
 
 Exit: every item in the register below is closed or carried into `docs/STABILITY-1.0.md` (the 1.0 readiness note) with a reason and a cost; the performance pass and the security and edge-case review are recorded; no `-rc` tag before this exit.
@@ -257,7 +265,7 @@ Exit: every item in the register below is closed or carried into `docs/STABILITY
 **3. Re-run the security and edge-case review.** Every threat T-1 to T-40 re-tested against the release candidate's code, every validation rule V-1 to V-26, the fuzz targets with a long run on an out-of-repository corpus, the loom models, the leak test at 100k connections (NFR-19), and an adversarial review of every hook seam; findings fixed test first.
 
 ## v1.0.0 - Stable
-- Release candidates (`1.0.0-rc.N`) only after the v0.10.x polish exit, with no API change across two of them.
+- Release candidates (`1.0.0-rc.N`) only after the v0.11.x polish exit, with no API change across two of them.
 - API frozen until 2.0; the full audit (API, docs, tests, benchmarks, security) recorded in `docs/STABILITY-1.0.md`; `dev/DIRECTIVES.md` definition of done item 10 satisfied. James decides the release.
 
 ## After 1.0

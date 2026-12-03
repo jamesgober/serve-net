@@ -1597,9 +1597,11 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             0,
             &mut self.out,
         ) {
-            shared
-                .observer
-                .service_error(&self.ex.env, "a reply part could not be encoded");
+            let why = shared
+                .family
+                .reply_fault(&self.ex.reply.parts)
+                .unwrap_or("a reply part could not be encoded");
+            shared.observer.service_error(&self.ex.env, why);
             self.end = Some(EndReason::ServiceClosed);
             return self.refuse(io, e.kind, e.status, None, RequestEnd::Refused(e.kind));
         }
@@ -1720,9 +1722,11 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 }
             }
             Err(e) => {
-                shared
-                    .observer
-                    .service_error(&self.ex.env, "reply could not be encoded");
+                let why = shared
+                    .family
+                    .reply_fault(&self.ex.reply.parts)
+                    .unwrap_or("reply could not be encoded");
+                shared.observer.service_error(&self.ex.env, why);
                 self.end = Some(EndReason::ServiceClosed);
                 return self.refuse(io, e.kind, e.status, None, RequestEnd::Refused(e.kind));
             }
