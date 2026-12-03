@@ -13,6 +13,43 @@
 
 ---
 
+## [0.10.0] - 2026-12-03
+
+Streamed replies with a declared length, and streamed replies over HTTP/2.
+
+### Added
+
+- `HttpReply::stream_sized(len)` sends a reply in parts with
+  `content-length: len` instead of chunked framing, so a download's size is
+  in its head and the connection can be reused after it.
+  `ReplyStream::remaining` gives the bytes still to send. Every part is
+  checked against the length before any of it is written: a part that would
+  go past it, or a last part that leaves it short, fails the reply and is
+  reported to the observer as a `service_error`. The client never sees a
+  body that looks whole when it is not: a 500 when nothing has left yet,
+  otherwise an abortive close (HTTP/1.1, and the connection is not reused)
+  or a reset of the stream (HTTP/2, and the connection goes on).
+- Streamed replies (`stream` and `stream_sized`) over HTTP/2. The service
+  is asked for the next part only once the last one was taken under the
+  stream's and the connection's flow-control windows, so a client that
+  reads slowly holds back the service and not memory. A sized stream ends
+  with `END_STREAM` after exactly `len` bytes.
+- `Family::reply_fault`, so a family can say why `respond_stream` failed.
+
+### Changed
+
+- To a `HEAD` request, a streamed reply's head is the whole reply: the
+  service is called once and not asked for parts the client would never
+  see. Before, it was called for every part and the parts were dropped.
+- An HTTP/2 stream whose reply makes no progress for `write_stall`,
+  because the client keeps its window shut, is reset with `CANCEL` and
+  ends as `TimedOut`. Before, it was held as long as the connection lived.
+- On HTTP/2, `Outcome::More` from a reply that is not streamed is answered
+  500 with a `service_error`, as on HTTP/1.1.
+- The beta moves to 0.11.0, with its exit unchanged; FastCGI moves with it.
+
+---
+
 ## [0.9.0] - 2026-11-20
 
 HTTP/2, and closing a WebSocket from any thread. A minor version because
@@ -633,7 +670,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/jamesgober/serve-net/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/jamesgober/serve-net/compare/v0.8.4...v0.9.0
 [0.8.3]: https://github.com/jamesgober/serve-net/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/jamesgober/serve-net/compare/v0.8.1...v0.8.2
