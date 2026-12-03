@@ -1240,50 +1240,59 @@ mod imp {
         /// A deadline passed: every stream past its own deadline is answered.
         pub(crate) fn h2_timer<I: Io>(&mut self, io: &mut I) -> Step {
             self.with_link(|this, link| {
-                let now = io.now();
-                let late: Vec<(u32, Phase2)> = link
-                    .streams
-                    .iter()
-                    .filter_map(|(id, s)| match s.phase {
-                        Phase2::Reading if s.ex.env.deadline <= now => Some((*id, s.phase)),
-                        Phase2::Parked { until } if until <= now => Some((*id, s.phase)),
-                        Phase2::Sending { stall, .. } if stall <= now => Some((*id, s.phase)),
-                        _ => None,
-                    })
-                    .collect();
-                for (id, phase) in late {
-                    match phase {
-                        Phase2::Reading => this.h2_refuse(
-                            io,
-                            link,
-                            id,
-                            RefusalKind::BodyTimeout,
-                            408,
-                            None,
-                            RequestEnd::TimedOut,
-                        ),
-                        // The client kept the stream's window shut for
-                        // `write_stall`: the reply cannot finish.
-                        Phase2::Sending { .. } => {
-                            this.h2_abort_stream(link, id, ErrorCode::CANCEL, RequestEnd::TimedOut)
-                        }
-                        _ => {
-                            this.h2_cancel_deferred(link, id);
-                            this.h2_refuse(
-                                io,
-                                link,
-                                id,
-                                RefusalKind::ReplyTimeout,
-                                503,
-                                None,
-                                RequestEnd::TimedOut,
-                            );
-                        }
-                    }
-                }
+                this.h2_expire(io, link);
                 this.h2_flush(io, link)
             })
             .unwrap_or(Step::Close)
+        }
+
+        /// Answers every stream past its own deadline. Runs on the timer and
+        /// after each write: while output is queued the deadline is held back
+        /// from net-io (D-126), so a long reply on one stream must not keep
+        /// another stream's deadline from being seen. Allocates nothing when
+        /// no stream is late.
+        fn h2_expire<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>) {
+            let now = io.now();
+            let late: Vec<(u32, Phase2)> = link
+                .streams
+                .iter()
+                .filter_map(|(id, s)| match s.phase {
+                    Phase2::Reading if s.ex.env.deadline <= now => Some((*id, s.phase)),
+                    Phase2::Parked { until } if until <= now => Some((*id, s.phase)),
+                    Phase2::Sending { stall, .. } if stall <= now => Some((*id, s.phase)),
+                    _ => None,
+                })
+                .collect();
+            for (id, phase) in late {
+                match phase {
+                    Phase2::Reading => self.h2_refuse(
+                        io,
+                        link,
+                        id,
+                        RefusalKind::BodyTimeout,
+                        408,
+                        None,
+                        RequestEnd::TimedOut,
+                    ),
+                    // The client kept the stream's window shut for
+                    // `write_stall`: the reply cannot finish.
+                    Phase2::Sending { .. } => {
+                        self.h2_abort_stream(link, id, ErrorCode::CANCEL, RequestEnd::TimedOut)
+                    }
+                    _ => {
+                        self.h2_cancel_deferred(link, id);
+                        self.h2_refuse(
+                            io,
+                            link,
+                            id,
+                            RefusalKind::ReplyTimeout,
+                            503,
+                            Some(super::super::RETRY_AFTER_TIMEOUT),
+                            RequestEnd::TimedOut,
+                        );
+                    }
+                }
+            }
         }
 
         /// The peer closed its side: nothing more can arrive or be read.
@@ -1318,6 +1327,7 @@ mod imp {
 
         /// The output drained: continue what waits for room.
         pub(crate) fn h2_writable<I: Io>(&mut self, io: &mut I) -> Step {
+            let _ = self.with_link(|this, link| this.h2_expire(io, link));
             self.h2_drive(io, &[]).1
         }
 

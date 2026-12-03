@@ -155,6 +155,8 @@ impl Drop for Seat {
 struct NetIo<'a, 'b> {
     cx: &'a mut SessionContext<'b>,
     rt: &'a Runtime,
+    /// An exchange deadline held back until the output is sent (D-126).
+    held: &'a mut Option<Instant>,
 }
 
 impl Io for NetIo<'_, '_> {
@@ -162,7 +164,24 @@ impl Io for NetIo<'_, '_> {
         self.cx.now()
     }
     fn set_exchange_deadline(&mut self, at: Option<Instant>) {
-        self.cx.set_exchange_deadline(at);
+        // net-io checks the exchange deadline in its write wait too, and a
+        // deadline that passes there closes the connection abortively
+        // without calling the session. A deadline meant for the next wait
+        // for input (the idle trim, the next request, a ping) would cut a
+        // reply the client is still taking: it waits until the output is
+        // sent. The write is bounded meanwhile by `write_stall` and the
+        // minimum outbound rate (D-126).
+        if at.is_some() && !self.cx.output().is_empty() {
+            *self.held = at;
+            self.cx.set_exchange_deadline(None);
+        } else {
+            *self.held = None;
+            self.cx.set_exchange_deadline(at);
+        }
+    }
+    fn bound_write(&mut self, at: Instant) {
+        *self.held = None;
+        self.cx.set_exchange_deadline(Some(at));
     }
     fn set_phase(&mut self, phase: Phase) {
         self.cx.set_phase(match phase {
@@ -239,6 +258,9 @@ pub(crate) struct ServeSession<F: Family, S: Service<F>, H: Hooks> {
     /// the blocking driver is out (D-115): its timeout goes on with
     /// `on_writable`.
     rearm: bool,
+    /// The exchange deadline [`NetIo`] held back while output was queued;
+    /// set once net-io sent it (D-126).
+    held: Option<Instant>,
     _seat: Seat,
 }
 
@@ -265,6 +287,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
         let mut io = NetIo {
             cx: &mut *cx,
             rt: &self.rt,
+            held: &mut self.held,
         };
         let s = self.conn.on_open(&mut io, self.over_cap);
         self.conn.count_opened(self.worker);
@@ -275,6 +298,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
         let mut io = NetIo {
             cx: &mut *cx,
             rt: &self.rt,
+            held: &mut self.held,
         };
         let (n, s) = self.conn.on_data(&mut io, input.bytes());
         input.consume(n);
@@ -282,6 +306,10 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
     }
 
     fn on_writable(&mut self, cx: &mut SessionContext<'_>) -> net_io::Step {
+        // The output is sent: a deadline held back for it runs from here.
+        if let Some(at) = self.held.take() {
+            cx.set_exchange_deadline(Some(at));
+        }
         // A parked reply keeps waiting, a refusal closes; any other interrupted
         // step continues with what the machine does after a write (pipelined
         // input already in the engine).
@@ -291,6 +319,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
         let mut io = NetIo {
             cx: &mut *cx,
             rt: &self.rt,
+            held: &mut self.held,
         };
         let s = self.conn.on_writable(&mut io);
         let s = handed(s, cx, &mut self.resume);
@@ -303,6 +332,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
         let mut io = NetIo {
             cx: &mut *cx,
             rt: &self.rt,
+            held: &mut self.held,
         };
         let s = self.conn.on_wake(&mut io, token, value);
         handed(s, cx, &mut self.resume)
@@ -315,6 +345,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
             let mut io = NetIo {
                 cx: &mut *cx,
                 rt: &self.rt,
+                held: &mut self.held,
             };
             let s = self.conn.on_writable(&mut io);
             return handed(s, cx, &mut self.resume);
@@ -331,6 +362,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
         let mut io = NetIo {
             cx: &mut *cx,
             rt: &self.rt,
+            held: &mut self.held,
         };
         let s = self.conn.on_timeout(&mut io, which);
         // net-io turns a `Close` from here into an immediate close, so a
@@ -346,6 +378,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
         let mut io = NetIo {
             cx: &mut *cx,
             rt: &self.rt,
+            held: &mut self.held,
         };
         let s = self.conn.on_peer_closed(&mut io);
         handed(s, cx, &mut self.resume)
@@ -491,6 +524,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> Factory<F, S, H> {
             over_cap,
             resume: None,
             rearm: false,
+            held: None,
             _seat: seat,
         })
     }

@@ -298,7 +298,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                     let due = io.now() + CLOSE_WAIT;
                     link.close_due = Some(due);
                     link.timer = link.timer.min(due);
-                    io.set_exchange_deadline(Some(link.timer));
+                    io.bound_write(link.timer);
                 }
             }
             SenderClose::Now(code, reason) => {
@@ -306,7 +306,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 self.end.get_or_insert(EndReason::ServiceClosed);
                 link.close_due = None;
                 link.timer = io.now() + CLOSE_WAIT;
-                io.set_exchange_deadline(Some(link.timer));
+                io.bound_write(link.timer);
             }
         }
         if !self.ws_push(io, link) {
@@ -406,7 +406,13 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     /// the connection there), with the link's deadline.
     fn ws_idle<I: Io>(io: &mut I, link: &WsLink) {
         io.set_phase(Phase::Idle);
-        io.set_exchange_deadline(Some(link.timer));
+        if link.close_due.is_some() || link.finish {
+            // A close's wait bounds the messages queued ahead of it too.
+            io.bound_write(link.timer);
+        } else {
+            // A ping waits until what is queued is sent (D-126).
+            io.set_exchange_deadline(Some(link.timer));
+        }
     }
 
     /// After the 101 left: `upgraded`, the HTTP engine's memory back, the

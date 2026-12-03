@@ -570,7 +570,12 @@ fn test_deferred_deadline_refusal_and_late_complete_expired() {
     c.on_open(&mut io, false);
     let _ = c.on_data(&mut io, GET);
     assert_eq!(c.on_timeout(&mut io, Timeout::Park), Step::Close);
-    assert_eq!(replies(&io.written)[0].status, 503);
+    let reply = &replies(&io.written)[0];
+    assert_eq!(reply.status, 503);
+    // Nothing of the reply had left: the client may try again (D-126).
+    let head = String::from_utf8_lossy(&io.written).to_ascii_lowercase();
+    assert!(head.contains("retry-after: 1\r\n"), "{head}");
+    assert!(reply.closes, "{head}");
     let token = shared.service.0.lock().unwrap().take().unwrap();
     assert!(token.is_cancelled());
     assert!(matches!(
