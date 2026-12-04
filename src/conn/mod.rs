@@ -82,8 +82,13 @@ pub(crate) enum Timeout {
 pub(crate) trait Io {
     /// The worker's clock.
     fn now(&self) -> Instant;
-    /// The exchange deadline; `None` clears it.
+    /// The exchange deadline for the next wait for input; `None` clears it.
+    /// Under net-io, one set while output is queued waits until the output
+    /// is sent (D-126).
     fn set_exchange_deadline(&mut self, at: Option<Instant>);
+    /// An exchange deadline that bounds the output queued now as well: when
+    /// it passes in the write, net-io closes the connection abortively.
+    fn bound_write(&mut self, at: Instant);
     /// Which transport deadlines run.
     fn set_phase(&mut self, phase: Phase);
     /// This connection's idle timeout from its next idle wait; `None`
@@ -311,6 +316,11 @@ const BODY_RETAIN: usize = 64 * 1024;
 /// A keep-alive connection quiet this long gives back its engine, reply, and
 /// body buffers (D-076, D-087): the next request allocates them again.
 pub(crate) const IDLE_TRIM_AFTER: Duration = Duration::from_secs(1);
+
+/// `Retry-After` on the 503 for a reply that ran past `reply_timeout` before
+/// any of it was sent (D-126): short, since the overload that held it back is
+/// usually brief.
+pub(crate) const RETRY_AFTER_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// One connection.
 pub(crate) struct Conn<F: Family, S: Service<F>, H: Hooks> {
@@ -756,11 +766,12 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             (Timeout::Park, State::Parked { .. }) => {
                 self.cancel_deferred();
                 self.end = Some(EndReason::ReplyTimeout);
+                // Nothing of the reply left: the client may try again (D-126).
                 self.refuse(
                     io,
                     RefusalKind::ReplyTimeout,
                     503,
-                    None,
+                    Some(RETRY_AFTER_TIMEOUT),
                     RequestEnd::TimedOut,
                 )
             }
@@ -1785,7 +1796,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         }
         self.finish_request(end);
         self.state = State::Closing;
-        io.set_exchange_deadline(Some(io.now() + self.limits().write_stall));
+        io.bound_write(io.now() + self.limits().write_stall);
         io.begin_reply();
         self.flush(io)
     }
@@ -1821,7 +1832,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         // and Windows drops a received reply on a reset: the client saw an
         // abort instead of the 503. Sending keeps the linger.
         io.set_phase(Phase::Sending);
-        io.set_exchange_deadline(Some(io.now() + self.limits().write_stall));
+        io.bound_write(io.now() + self.limits().write_stall);
         io.begin_reply();
         self.flush(io)
     }

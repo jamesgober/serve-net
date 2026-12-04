@@ -13,6 +13,32 @@
 
 ---
 
+## [0.10.1] - 2026-12-03
+
+### Fixed
+
+- A keep-alive reply could be cut with a reset when the client took more
+  than a second to read its last part. Once a reply was handed to net-io,
+  serve-net counted it done and armed the next wait's deadline (the 1 s
+  idle trim between requests), and net-io checks that deadline while it
+  waits to write too: when the client was slow to read the last of the
+  reply, the deadline passed mid-write and net-io reset the connection. A
+  proxy in front saw a crash, and the observer heard
+  `Transport(ExchangeDeadline)`. A deadline set while output is still
+  queued now waits until the output is sent; the write is bounded by
+  `write_stall` and the minimum outbound rate, as before. The same holds
+  for the next request's deadline, a WebSocket's ping timer, and HTTP/2's
+  per-stream deadlines, which could reset the whole HTTP/2 connection the
+  same way.
+
+### Changed
+
+- A deferred reply that runs past `reply_timeout` before any of it is sent
+  is answered 503 with `retry-after: 1`, over HTTP/1.1 (with
+  `connection: close`, closed cleanly) and HTTP/2 (on its stream only).
+
+---
+
 ## [0.10.0] - 2026-12-03
 
 Streamed replies with a declared length, and streamed replies over HTTP/2.
@@ -670,7 +696,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/jamesgober/serve-net/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/jamesgober/serve-net/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/jamesgober/serve-net/compare/v0.8.4...v0.9.0
 [0.8.3]: https://github.com/jamesgober/serve-net/compare/v0.8.2...v0.8.3

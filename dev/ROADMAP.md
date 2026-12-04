@@ -177,6 +177,9 @@ Sized streamed replies and streamed replies over HTTP/2, which web-net's `Body::
 - [x] Streamed replies over HTTP/2, paced by the flow-control windows; a stream whose window stays shut past `write_stall` is reset (D-124). `tests/h2_stream.rs`.
 - [x] 64 streams of 100 MB at once hold flat memory over HTTP/1.1 and HTTP/2 (`tests/stream_memory.rs`, ignored; run optimized).
 
+## v0.10.x - Patches
+- [x] 0.10.1 (2026-12-03): a deadline set while output is queued waits until the output is sent, so the idle trim, the next request's deadline, a WebSocket ping, or an HTTP/2 stream deadline no longer resets a connection whose client is slow to read the last of a reply; a reply that runs out of `reply_timeout` before its first byte is a 503 with `retry-after: 1` (D-126). `tests/deadlines.rs`.
+
 ## v0.11.0 - Beta
 Exit: a production site served for two weeks without a serve-net defect; no API change needed by the first real wrapper that is not already made; no API change across two beta releases; every document complete.
 - Moved from 0.8 (D-112), with 0.8's reasons. When fcgi-net is published: FastCGI on Linux and macOS first (`fastcgi`, `FastCgiListen`, `FastCgiIngress`, `Ingress::FastCgi`, `engine::FastCgi`, `ListenerSpec::fastcgi_descriptor_zero`, T-19, the `fastcgi_mapping` fuzz target, the T-19 attack test, `mod_proxy_fcgi`, nginx `fastcgi_pass`, `mod_fcgid` descriptor 0). Windows waits for the decision on a Windows FastCGI deployment.

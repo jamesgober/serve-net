@@ -555,6 +555,9 @@ impl Io for SimIo {
         self.deadline = at;
         self.deadline_sets += 1;
     }
+    fn bound_write(&mut self, at: Instant) {
+        self.set_exchange_deadline(Some(at));
+    }
     fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
     }

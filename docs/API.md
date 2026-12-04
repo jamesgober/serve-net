@@ -1798,7 +1798,7 @@ serve-net's budgets: the request-level ones it enforces itself and the transport
 |---|---|---|
 | `head_timeout` | serve-net (exchange deadline): from accept for the first request, from the first byte for later ones; total, never extended by input | slowloris (T-1) |
 | `request_timeout` | serve-net (exchange deadline) from the first head byte to the end of the body | slow bodies (T-2) |
-| `reply_timeout` | serve-net (park deadline) | deferred replies that never come (T-26) |
+| `reply_timeout` | serve-net (park deadline) | deferred replies that never come (T-26); answered 503 with `retry-after: 1` (0.10.1) |
 | `write_stall` | net-io's write deadline | slow readers (T-3) |
 | `min_rate` | net-io's meter, inbound while receiving and outbound while sending | trickles inside every per-read timeout |
 | `max_body` | the engine (the smaller of this and the engine's limit) | large uploads |
