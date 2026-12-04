@@ -50,6 +50,15 @@ that accepts net-io 0.8.
   connection table, which grows by doubling. Windows now meets the same
   4 KiB budget as the other platforms.
 
+### Fixed
+
+- A WebSocket whose service queued more in `opened` than the socket
+  takes at once, to a client that did not read for a ping interval, was
+  cut when the first ping came due (`Transport(ExchangeDeadline)`). The
+  ping now waits until the queued messages are sent; a client that stops
+  reading is still cut after `write_stall`. On Linux the socket buffers
+  usually took the whole push, so this showed mostly on macOS.
+
 ## [0.10.1] - 2026-12-03
 
 ### Fixed

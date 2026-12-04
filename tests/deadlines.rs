@@ -200,15 +200,15 @@ fn test_a_reply_out_of_time_before_its_first_byte_is_a_503_to_retry() {
     }
 }
 
-/// Pushes 25 binary messages of 10,000 bytes when it opens (under the
-/// output budget, over a Unix socket's buffers); echoes texts.
+/// Pushes this many binary messages of 10,000 bytes when it opens; echoes
+/// texts.
 #[cfg(all(unix, feature = "ws"))]
-struct Flood;
+struct Flood(usize);
 
 #[cfg(all(unix, feature = "ws"))]
 impl serve_net::WebSocketService for Flood {
     fn opened(&self, _env: &Envelope, conn: &mut serve_net::WebSocketConn<'_>) {
-        for _ in 0..25 {
+        for _ in 0..self.0 {
             conn.send_binary(&[b'y'; 10_000]).unwrap();
         }
     }
@@ -224,15 +224,18 @@ impl serve_net::WebSocketService for Flood {
     }
 }
 
+/// Upgrades every request to a WebSocket that floods this many messages,
+/// with an output budget that holds them all.
 #[cfg(all(unix, feature = "ws"))]
-struct WsApp;
+struct WsApp(usize);
 
 #[cfg(all(unix, feature = "ws"))]
 impl HttpService for WsApp {
     fn head(&self, _head: &serve_net::HttpHead<'_>, _env: &mut Envelope) -> serve_net::HeadAction {
         serve_net::HeadAction::Upgrade(
-            serve_net::WebSocketTarget::new(Flood)
+            serve_net::WebSocketTarget::new(Flood(self.0))
                 .ping_interval(Duration::from_secs(2))
+                .max_pending_output(self.0 * 10_100)
                 .into(),
         )
     }
@@ -246,20 +249,38 @@ impl HttpService for WsApp {
 /// than the time to the next ping (2 s): the ping's deadline used to pass
 /// inside net-io's wait to write and reset the connection. It takes every
 /// message once it reads again, answers the ping, and the socket goes on.
+/// 250,000 bytes: over a Unix socket's buffers on macOS, not on Linux.
 #[cfg(all(unix, feature = "ws"))]
 #[test]
 fn test_ws_a_member_that_pauses_reading_is_not_cut_by_the_ping_timer() {
+    paused_reader(25);
+}
+
+/// As above with 2,000,000 bytes, over a Unix socket's buffers everywhere:
+/// what `opened` queued behind the 101 waited for a client that was not
+/// reading, with the ping's deadline armed before it was queued, so the
+/// deadline was not held back and cut the connection at 2 s.
+#[cfg(all(unix, feature = "ws"))]
+#[test]
+fn test_ws_a_flood_queued_on_open_is_not_cut_by_the_ping_timer() {
+    paused_reader(200);
+}
+
+#[cfg(all(unix, feature = "ws"))]
+fn paused_reader(messages: usize) {
     use std::os::unix::net::UnixStream;
     use ws_net::{ClientHandshake, Connection, Event};
     for (i, workers) in drivers().into_iter().enumerate() {
-        let path =
-            std::env::temp_dir().join(format!("serve-net-wsslow-{}-{i}.sock", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "serve-net-wsslow-{}-{messages}-{i}.sock",
+            std::process::id()
+        ));
         let ends = Ends::default();
         let server = Server::builder()
             .listener(ListenerSpec::unix("api", &path))
             .workers(workers)
             .observer(ends.clone())
-            .serve(WsApp)
+            .serve(WsApp(messages))
             .unwrap();
         let mut s = UnixStream::connect(&path).unwrap();
         let start = Instant::now();
@@ -289,7 +310,8 @@ fn test_ws_a_member_that_pauses_reading_is_not_cut_by_the_ping_timer() {
         let why = |received: usize, raw: usize, what: String| -> String {
             let server = ends.wait(1, Duration::from_secs(3));
             format!(
-                "{what} after {received} message bytes ({raw} raw, {:?} in) on {workers:?};                  the server ended it with {server:?}",
+                "{what} after {received} message bytes ({raw} raw, {:?} in) on {workers:?}, \
+                 the server ended it with {server:?}",
                 start.elapsed()
             )
         };
@@ -310,7 +332,7 @@ fn test_ws_a_member_that_pauses_reading_is_not_cut_by_the_ping_timer() {
                     let out = conn.output().to_vec();
                     s.write_all(&out).unwrap();
                     conn.advance_output(out.len());
-                    if received == 250_000 && !asked {
+                    if received == messages * 10_000 && !asked {
                         conn.send_text("still here").unwrap();
                         asked = true;
                         continue;
@@ -328,7 +350,7 @@ fn test_ws_a_member_that_pauses_reading_is_not_cut_by_the_ping_timer() {
                 Err(e) => panic!("{e:?}"),
             }
         }
-        assert_eq!(received, 250_000);
+        assert_eq!(received, messages * 10_000);
         drop(s);
         let ends = ends.wait(1, Duration::from_secs(10));
         assert_eq!(ends.len(), 1);
