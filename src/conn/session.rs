@@ -248,7 +248,10 @@ fn handed(s: Step, cx: &mut SessionContext<'_>, resume: &mut Option<Step>) -> ne
 
 /// One connection under net-io.
 pub(crate) struct ServeSession<F: Family, S: Service<F>, H: Hooks> {
-    conn: Conn<F, S, H>,
+    /// Boxed: net-io keeps sessions inline in a slot vector that grows by
+    /// doubling, so every byte here costs up to twice over on an idle
+    /// connection; the box is one allocation at accept and none per request.
+    conn: Box<Conn<F, S, H>>,
     rt: Arc<Runtime>,
     worker: WorkerId,
     over_cap: bool,
@@ -335,6 +338,16 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
             held: &mut self.held,
         };
         let s = self.conn.on_wake(&mut io, token, value);
+        handed(s, cx, &mut self.resume)
+    }
+
+    fn on_drain(&mut self, cx: &mut SessionContext<'_>) -> net_io::Step {
+        let mut io = NetIo {
+            cx: &mut *cx,
+            rt: &self.rt,
+            held: &mut self.held,
+        };
+        let s = self.conn.on_drain(&mut io);
         handed(s, cx, &mut self.resume)
     }
 
@@ -518,7 +531,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> Factory<F, S, H> {
         }
         conn.offload_through(Arc::clone(&self.shared) as Arc<dyn JobService<F>>);
         Ok(ServeSession {
-            conn,
+            conn: Box::new(conn),
             rt: Arc::clone(&self.rt),
             worker: info.worker,
             over_cap,

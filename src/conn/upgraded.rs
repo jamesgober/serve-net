@@ -395,9 +395,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 }
                 self.ws = Some(link);
             }
-            let step = self.upgraded_data(io, &[]).1;
-            self.shared.control.said_goodbye(self.connection);
-            return step;
+            return self.upgraded_data(io, &[]).1;
         }
         self.upgraded_data(io, &[]).1
     }
@@ -660,6 +658,13 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             }
             let n = io.push(out);
             if n == 0 {
+                // Output is queued with the transport now. The link's
+                // deadline may have been set before it was (on open, before
+                // `opened` queued its messages), and net-io checks it in the
+                // wait to write: set again, a ping's deadline is held back
+                // until the output is sent, and a close's still bounds the
+                // write (D-129).
+                Self::ws_idle(io, link);
                 io.set_phase(Phase::Sending);
                 return false;
             }

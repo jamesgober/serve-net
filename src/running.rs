@@ -24,11 +24,11 @@ pub(crate) struct Merged<C: ControlLine> {
     owner: Arc<C>,
     epoch: crate::sync::AtomicU64,
     drain: crate::sync::Mutex<Option<Instant>>,
-    /// Upgraded connections, told when a drain begins: they wait in the idle
-    /// phase, where net-io's drain would close them without a goodbye.
+    /// Upgraded connections, woken when a drain begins so each says its
+    /// goodbye at once, even one busy writing. An idle one also hears it from
+    /// net-io's drain (`on_drain`), which keeps it open for the close
+    /// handshake.
     upgraded: crate::sync::Mutex<std::collections::HashMap<ConnectionId, Arc<dyn Waker>>>,
-    /// Upgraded connections told of the drain that have not said goodbye yet.
-    goodbyes: crate::sync::Mutex<std::collections::HashSet<ConnectionId>>,
 }
 
 impl<C: ControlLine> Merged<C> {
@@ -38,7 +38,6 @@ impl<C: ControlLine> Merged<C> {
             epoch: crate::sync::AtomicU64::new(0),
             drain: crate::sync::Mutex::new(None),
             upgraded: crate::sync::Mutex::new(std::collections::HashMap::new()),
-            goodbyes: crate::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -46,23 +45,6 @@ impl<C: ControlLine> Merged<C> {
     #[cfg(serve_net_loom)]
     pub(crate) fn own_deadline(&self) -> Option<Instant> {
         self.own()
-    }
-
-    /// Whether every connection told of the drain said goodbye (loom models).
-    #[cfg(serve_net_loom)]
-    pub(crate) fn goodbyes_empty(&self) -> bool {
-        self.goodbyes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-    }
-
-    /// An upgraded connection sent its goodbye (or closed) after a drain wake.
-    pub(crate) fn said_goodbye(&self, connection: ConnectionId) {
-        self.goodbyes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&connection);
     }
 
     /// An upgraded connection hears about a drain through `waker`.
@@ -76,10 +58,10 @@ impl<C: ControlLine> Merged<C> {
 
     #[cfg(feature = "ws")]
     pub(crate) fn unregister_upgraded(&self, connection: ConnectionId) {
-        let mut registry = self.upgraded.lock().unwrap_or_else(PoisonError::into_inner);
-        registry.remove(&connection);
-        self.said_goodbye(connection);
-        drop(registry);
+        self.upgraded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&connection);
     }
 
     fn own(&self) -> Option<Instant> {
@@ -121,9 +103,6 @@ pub(crate) trait DrainSwitch: Send + Sync + 'static {
     fn request(&self, deadline: Instant);
     /// Whether a drain was asked for, here or on the owner's line.
     fn is_draining(&self) -> bool;
-    /// Waits until every upgraded connection told of the drain has said
-    /// goodbye, or `until`: net-io's drain closes idle connections at once.
-    fn await_goodbyes(&self, until: Instant);
 }
 
 impl<C: ControlLine> DrainSwitch for Merged<C> {
@@ -136,40 +115,19 @@ impl<C: ControlLine> DrainSwitch for Merged<C> {
         *own = Some(next);
         drop(own);
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        // Upgraded connections wait for input; wake each so it says goodbye
-        // (a WebSocket's 1001) before net-io's drain closes idle connections.
-        // The registry stays locked while the goodbyes are recorded: a
-        // connection that closes meanwhile is either not collected or, after,
-        // removes the id it finds (registry before goodbyes, as in
-        // `unregister_upgraded`).
-        let upgraded: Vec<(ConnectionId, Arc<dyn Waker>)> = {
-            let registry = self.upgraded.lock().unwrap_or_else(PoisonError::into_inner);
-            let list: Vec<_> = registry
-                .iter()
-                .map(|(id, w)| (*id, Arc::clone(w)))
-                .collect();
-            self.goodbyes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(list.iter().map(|(id, _)| *id));
-            list
-        };
+        // Wake each upgraded connection so it says goodbye (a WebSocket's
+        // 1001) now, even one busy writing. A wake that cannot be posted
+        // leaves it to net-io's drain, which calls `on_drain` once the
+        // connection is idle.
+        let upgraded: Vec<(ConnectionId, Arc<dyn Waker>)> = self
+            .upgraded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(id, w)| (*id, Arc::clone(w)))
+            .collect();
         for (id, waker) in upgraded {
-            if waker.post(id, crate::reply::WAKE_DRAIN, 0).is_err() {
-                self.said_goodbye(id);
-            }
-        }
-    }
-
-    fn await_goodbyes(&self, until: Instant) {
-        while Instant::now() < until
-            && !self
-                .goodbyes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
-        {
-            std::thread::sleep(Duration::from_millis(1));
+            let _ = waker.post(id, crate::reply::WAKE_DRAIN, 0);
         }
     }
 
@@ -197,15 +155,16 @@ pub struct DrainReport {
     pub elapsed: Duration,
     /// Whether the deadline passed with connections still open.
     pub deadline_hit: bool,
-    /// net-io's shutdown had not returned 5 s after the deadline: a worker is
-    /// stuck (a service that never returns, or a dead worker). `drain`
-    /// returns anyway, and the stuck threads are left behind; the process
-    /// should exit (0.8.0).
+    /// A worker was stuck (a service that never returns, or a dead worker):
+    /// net-io left its thread behind after the deadline, or its shutdown had
+    /// not returned 5 s after it. `drain` returns anyway; the process should
+    /// exit (0.8.0).
     pub stuck: bool,
 }
 
 impl DrainReport {
-    fn from_net(r: net_io::DrainReport, counters: &Counters) -> Self {
+    /// `detached`: whether net-io left a worker thread behind in the stop.
+    fn from_net(r: net_io::DrainReport, counters: &Counters, detached: bool) -> Self {
         let (requests_finished, refused_while_draining) = counters.draining();
         DrainReport {
             graceful: r.graceful,
@@ -213,8 +172,8 @@ impl DrainReport {
             requests_finished,
             refused_while_draining,
             elapsed: r.took,
-            deadline_hit: r.killed > 0,
-            stuck: false,
+            deadline_hit: r.killed > 0 || detached,
+            stuck: detached,
         }
     }
 
@@ -237,14 +196,19 @@ impl DrainReport {
 const DRAIN_MARGIN: Duration = Duration::from_secs(5);
 
 /// Shuts `server` down with `deadline`, waiting at most `DRAIN_MARGIN` past
-/// it: a stuck worker cannot hang the caller (D-111). The shutdown runs on a
-/// thread of its own, which is left behind when it does not come back.
+/// it: a stuck worker cannot hang the caller (D-111). net-io bounds its own
+/// stop (about 2 s past the deadline) and counts a thread it leaves behind;
+/// the margin covers what it does not bound (a gate's `admit` that never
+/// returns). The shutdown runs on a thread of its own, which is left behind
+/// when it does not come back.
 fn bounded_shutdown(
     server: net_io::Server,
+    handle: &net_io::ServerHandle,
     deadline: Instant,
     started: Instant,
     counters: &Counters,
 ) -> DrainReport {
+    let detached = handle.stats().workers_detached;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let spawned = std::thread::Builder::new()
         .name("serve-net-drain".into())
@@ -258,7 +222,9 @@ fn bounded_shutdown(
     }
     let wait = deadline.saturating_duration_since(Instant::now()) + DRAIN_MARGIN;
     match rx.recv_timeout(wait) {
-        Ok(report) => DrainReport::from_net(report, counters),
+        Ok(report) => {
+            DrainReport::from_net(report, counters, handle.stats().workers_detached > detached)
+        }
         Err(_) => DrainReport::stuck(counters, started.elapsed()),
     }
 }
@@ -311,6 +277,8 @@ pub(crate) struct ListenerMeta {
     pub(crate) settings: String,
     /// The limits net-io enforces on this listener, fixed when it was bound.
     pub(crate) net_limits: net_io::Limits,
+    /// Reactor workers of its own, fixed when the server started.
+    pub(crate) workers: Option<u16>,
 }
 
 impl ListenerMeta {
@@ -338,8 +306,6 @@ const ACCEPT_SETTLE_TICK: Duration = Duration::from_millis(1);
 const ACCEPT_SETTLE_QUIET: u32 = 3;
 const ACCEPT_SETTLE_MAX: Duration = Duration::from_millis(50);
 /// The longest a drain waits for an accept thread to start it.
-/// The longest a drain waits for upgraded connections' goodbyes.
-const GOODBYE_MAX: Duration = Duration::from_millis(250);
 const DRAIN_START_MAX: Duration = Duration::from_millis(100);
 
 /// What a bound and a running server hold.
@@ -578,14 +544,13 @@ impl Running {
         inner.settle_accepts();
         // Replies in flight read the line live and carry the close signal.
         inner.switch.request(deadline);
-        // Upgraded connections say goodbye first (a WebSocket's 1001): at most
-        // 250 ms, never past the deadline (D-092).
-        inner
-            .switch
-            .await_goodbyes(deadline.min(Instant::now() + GOODBYE_MAX));
+        // Upgraded connections are woken to say goodbye (a WebSocket's
+        // 1001); net-io's drain keeps them open for the close handshake
+        // (`on_drain`), so nothing waits here.
         inner.await_drain_start();
         let (counters, notifier) = (Arc::clone(&inner.counters), Arc::clone(&inner.notifier));
-        let report = bounded_shutdown(inner.into_server(), deadline, started, &counters);
+        let handle = inner.handle.clone();
+        let report = bounded_shutdown(inner.into_server(), &handle, deadline, started, &counters);
         notifier.drain_finished(&report);
         report
     }
@@ -605,7 +570,11 @@ impl Running {
     pub fn wait(mut self) -> DrainReport {
         let inner = self.inner.take().unwrap_or_else(|| unreachable!());
         let (counters, notifier) = (Arc::clone(&inner.counters), Arc::clone(&inner.notifier));
-        let report = DrainReport::from_net(inner.into_server().wait_for_stop(), &counters);
+        let handle = inner.handle.clone();
+        let detached = handle.stats().workers_detached;
+        let net = inner.into_server().wait_for_stop();
+        let report =
+            DrainReport::from_net(net, &counters, handle.stats().workers_detached > detached);
         notifier.drain_finished(&report);
         report
     }

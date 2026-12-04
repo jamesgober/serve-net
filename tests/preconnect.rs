@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serve_net::net_io::{Direction, Event};
 use serve_net::{CloseReason, EventSink, Ingress, Limits, ListenerSpec, Server, Workers};
-use tls_net::{ClientBuilder, ClientSession, KeySource, TlsServer, TrustAnchors};
+use tls_net::{ClientSession, KeySource, TlsClient, TlsServer, TrustAnchors};
 
 const SITE_PEM: &[u8] = include_bytes!("data/site.pem");
 const SITE_KEY: &[u8] = include_bytes!("data/site.key");
@@ -88,7 +88,7 @@ fn serve(workers: Workers, tls: bool) -> (serve_net::Running, SocketAddr, Closes
 
 /// A TLS client that finishes the handshake and then holds the socket.
 fn handshaken(addr: SocketAddr) -> (TcpStream, ClientSession) {
-    let mut session = ClientBuilder::new()
+    let mut session = TlsClient::builder()
         .trust(TrustAnchors::from_pem(CA_PEM).unwrap())
         .build()
         .unwrap()

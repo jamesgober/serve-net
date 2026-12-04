@@ -706,6 +706,18 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         step
     }
 
+    /// A drain reached the connection between exchanges (net-io's
+    /// `on_drain`). A WebSocket sends its 1001 and closes once the peer
+    /// answers; HTTP/2 sends GOAWAY and closes once its streams are done;
+    /// both are bounded by the drain deadline. Anything else closes now.
+    pub(crate) fn on_drain<I: Io>(&mut self, io: &mut I) -> Step {
+        match self.state {
+            State::Upgraded => self.upgraded_wake(io, crate::reply::WAKE_DRAIN),
+            State::Http2 => self.h2_drain(io),
+            _ => Step::Close,
+        }
+    }
+
     /// A completion for this connection arrived.
     pub(crate) fn on_wake<I: Io>(&mut self, io: &mut I, token: u32, value: u64) -> Step {
         if self.state == State::Upgraded {

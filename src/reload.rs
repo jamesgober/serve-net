@@ -113,6 +113,16 @@ pub(crate) fn transport_key(ingress: &Ingress) -> String {
     }
 }
 
+/// net-io gives a listener workers of its own only when the server starts.
+fn listener_workers(spec: &ListenerSpec) -> ConfigError {
+    error(
+        RuleId::ListenerWorkers,
+        Subject::Listener(spec.name.clone()),
+        "a listener's own workers are fixed when the server starts",
+        "restart to add or change them",
+    )
+}
+
 fn error(rule: RuleId, subject: Subject, message: &'static str, hint: &'static str) -> ConfigError {
     ConfigError::new(rule, subject, message, hint)
 }
@@ -178,6 +188,9 @@ impl Reloader {
             match old {
                 // The same socket: changes apply in place.
                 Some((id, meta)) if meta.source == spec.source => {
+                    if meta.workers != spec.workers {
+                        errors.push(listener_workers(&spec));
+                    }
                     if meta.transport != transport_key(&spec.ingress) {
                         errors.push(error(
                             RuleId::ReloadListener,
@@ -189,7 +202,12 @@ impl Reloader {
                     kept.push((id, spec));
                 }
                 // New, or a changed socket: a removal plus an addition.
-                _ => added.push(spec),
+                _ => {
+                    if spec.workers.is_some() {
+                        errors.push(listener_workers(&spec));
+                    }
+                    added.push(spec);
+                }
             }
         }
         if let Some(errors) = ConfigErrors::from_vec(errors) {

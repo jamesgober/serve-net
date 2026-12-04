@@ -13,6 +13,52 @@
 
 ---
 
+## [0.11.0] - 2026-12-04
+
+serve-net now runs on net-io 0.8 and ws-net 0.10. Both are re-exported
+(`serve_net::net_io`, `serve_net::ws_net`), so a program that names their
+types through serve-net, or hands serve-net a TLS acceptor, moves with
+them. For TLS through tls-net, use tls-net 0.11.1 or later, the first
+that accepts net-io 0.8.
+
+### Added
+
+- `ListenerSpec::workers(n)`: on the reactor, `n` workers of the
+  listener's own besides the server's. Its connections run only there and
+  no other listener's do, so a flood on a public listener cannot take an
+  admin listener's threads. Refused on the blocking driver, for 0, and in a
+  reload that adds or changes it (`RuleId::ListenerWorkers`).
+
+### Changed
+
+- A drain that reaches an open WebSocket between messages keeps it until
+  the client answers the 1001 Close, or the drain deadline passes. Before,
+  the drain waited at most 250 ms for the 1001 to leave and then closed the
+  connection, sometimes before the client had answered.
+- A drain that reaches an idle HTTP/2 connection sends GOAWAY with
+  `NO_ERROR` and closes once its streams are done, so the client knows
+  nothing it sent was lost. Before, the connection closed without one.
+- A connection accepted as a drain began, which has sent nothing yet, now
+  gets its first request answered within net-io's `first_request_grace`
+  (1 s by default, set through `transport_limits`).
+- `drain` with a worker that never comes back returns about 2 s past its
+  deadline, not 5 s: net-io bounds the stop itself and reports the thread
+  it leaves behind, which sets `DrainReport::stuck`.
+- An idle keep-alive connection holds less: about 3.1 KB on Linux and
+  3.3 KB on Windows, down from 3.9 KB and 4.1 KB. The per-connection state
+  is allocated once at accept instead of stored inline in net-io's
+  connection table, which grows by doubling. Windows now meets the same
+  4 KiB budget as the other platforms.
+
+### Fixed
+
+- A WebSocket whose service queued more in `opened` than the socket
+  takes at once, to a client that did not read for a ping interval, was
+  cut when the first ping came due (`Transport(ExchangeDeadline)`). The
+  ping now waits until the queued messages are sent; a client that stops
+  reading is still cut after `write_stall`. On Linux the socket buffers
+  usually took the whole push, so this showed mostly on macOS.
+
 ## [0.10.1] - 2026-12-03
 
 ### Fixed
@@ -696,7 +742,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/jamesgober/serve-net/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/jamesgober/serve-net/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/jamesgober/serve-net/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/jamesgober/serve-net/compare/v0.8.4...v0.9.0

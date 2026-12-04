@@ -593,11 +593,17 @@ where
         // a reload keeps to what was checked.
         let descriptors = net_io::descriptor_limit();
         let (soft, hard, threads) = connection_caps(&limits, &workers, descriptors);
+        // net-io numbers a listener's own workers after the shared ones, so
+        // every per-worker table covers them too.
+        let all_workers = listeners
+            .iter()
+            .filter_map(|l| l.workers)
+            .fold(threads, u16::saturating_add);
 
         let mut admit = hooks.admit;
         admit.driver(workers.resolved(), soft);
-        admit.prepare(threads, &profiles);
-        let counters = Arc::new(Counters::new(threads));
+        admit.prepare(all_workers, &profiles);
+        let counters = Arc::new(Counters::new(all_workers));
         let runtime_listeners = listeners
             .iter()
             .map(|l| listener_runtime(l, Cap::new(l.max_connections)))
@@ -617,7 +623,7 @@ where
             .collect();
         let rt = Arc::new(Runtime::new(
             Some(shared_seats(soft, &profiles)),
-            threads,
+            all_workers,
             workers.resolved() == DriverKind::Blocking,
         ));
 
@@ -749,7 +755,7 @@ where
         let factory = Factory {
             shared,
             rt: Arc::clone(&rt),
-            readers: (0..threads.max(1))
+            readers: (0..all_workers.max(1))
                 .map(|_| {
                     crate::conn::session::TableReader(crate::sync::Mutex::new(tables.reader()))
                 })
@@ -1005,6 +1011,7 @@ pub(crate) fn listener_meta(l: &ListenerSpec, net_limits: net_io::Limits) -> Lis
         transport: transport_key(&l.ingress),
         settings: format!("{:?} {:?} {:?}", l.ingress, l.scheme, l.max_connections),
         net_limits,
+        workers: l.workers,
     }
 }
 
@@ -1063,6 +1070,9 @@ pub(crate) fn net_listener(
     }
     if matches!(spec.ingress, Ingress::DirectTls) {
         net_spec = net_spec.tls(true);
+    }
+    if let Some(n) = spec.workers {
+        net_spec = net_spec.workers(n);
     }
     if let Some(ProxySource {
         kind: ProxyKind::ProxyProtocol(versions),

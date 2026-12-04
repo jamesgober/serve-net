@@ -83,10 +83,10 @@ more push into net-io per reply.
 
 ## Idle memory (P-5, NFR-3)
 
-About 3.8 KB per idle keep-alive connection on Linux, 3.0 KB on macOS, and 4.0 KB on Windows on the
-reactor (D-094, D-109), enforced by `tests/idle.rs` in CI with 10,000 connections: 4 KiB, and 4.25 KiB
-on Windows, where net-io's completion-port bookkeeping adds about 150 bytes (in the register). Met on
-Linux and macOS. The idle trim (D-087) releases the engine, output, body, and reply buffers after a
+About 3.1 KB per idle keep-alive connection on Linux and 3.3 KB on Windows on the reactor (D-094,
+D-109, D-128), enforced by `tests/idle.rs` in CI with 10,000 connections at 4 KiB on every platform.
+Met everywhere since 0.11, when the per-connection state moved behind one box (D-128): net-io keeps
+sessions in a slot vector that grows by doubling, so a session stored inline cost up to twice its size. The idle trim (D-087) releases the engine, output, body, and reply buffers after a
 quiet second, on net-io 0.6.1 or later, which returns the buffer a timer callback held.
 
 ## Throughput against other servers (P-2 to P-4, NFR-5)

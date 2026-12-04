@@ -200,6 +200,166 @@ fn test_a_reply_out_of_time_before_its_first_byte_is_a_503_to_retry() {
     }
 }
 
+/// Pushes this many binary messages of 10,000 bytes when it opens; echoes
+/// texts.
+#[cfg(all(unix, feature = "ws"))]
+struct Flood(usize);
+
+#[cfg(all(unix, feature = "ws"))]
+impl serve_net::WebSocketService for Flood {
+    fn opened(&self, _env: &Envelope, conn: &mut serve_net::WebSocketConn<'_>) {
+        for _ in 0..self.0 {
+            conn.send_binary(&[b'y'; 10_000]).unwrap();
+        }
+    }
+    fn message(
+        &self,
+        _env: &Envelope,
+        message: serve_net::WsMessage<'_>,
+        conn: &mut serve_net::WebSocketConn<'_>,
+    ) {
+        if let serve_net::WsMessage::Text(t) = message {
+            conn.send_text(t).unwrap();
+        }
+    }
+}
+
+/// Upgrades every request to a WebSocket that floods this many messages,
+/// with an output budget that holds them all.
+#[cfg(all(unix, feature = "ws"))]
+struct WsApp(usize);
+
+#[cfg(all(unix, feature = "ws"))]
+impl HttpService for WsApp {
+    fn head(&self, _head: &serve_net::HttpHead<'_>, _env: &mut Envelope) -> serve_net::HeadAction {
+        serve_net::HeadAction::Upgrade(
+            serve_net::WebSocketTarget::new(Flood(self.0))
+                .ping_interval(Duration::from_secs(2))
+                .max_pending_output(self.0 * 10_100)
+                .into(),
+        )
+    }
+    fn call(&self, _req: &HttpRequest<'_>, _env: &Envelope, reply: &mut HttpReply) -> Outcome {
+        reply.status(404);
+        Outcome::Done
+    }
+}
+
+/// A WebSocket member that stops reading while a push is queued, for longer
+/// than the time to the next ping (2 s): the ping's deadline used to pass
+/// inside net-io's wait to write and reset the connection. It takes every
+/// message once it reads again, answers the ping, and the socket goes on.
+/// 250,000 bytes: over a Unix socket's buffers on macOS, not on Linux.
+#[cfg(all(unix, feature = "ws"))]
+#[test]
+fn test_ws_a_member_that_pauses_reading_is_not_cut_by_the_ping_timer() {
+    paused_reader(25);
+}
+
+/// As above with 2,000,000 bytes, over a Unix socket's buffers everywhere:
+/// what `opened` queued behind the 101 waited for a client that was not
+/// reading, with the ping's deadline armed before it was queued, so the
+/// deadline was not held back and cut the connection at 2 s.
+#[cfg(all(unix, feature = "ws"))]
+#[test]
+fn test_ws_a_flood_queued_on_open_is_not_cut_by_the_ping_timer() {
+    paused_reader(200);
+}
+
+#[cfg(all(unix, feature = "ws"))]
+fn paused_reader(messages: usize) {
+    use std::os::unix::net::UnixStream;
+    use ws_net::{ClientHandshake, Connection, Event};
+    for (i, workers) in drivers().into_iter().enumerate() {
+        let path = std::env::temp_dir().join(format!(
+            "serve-net-wsslow-{}-{messages}-{i}.sock",
+            std::process::id()
+        ));
+        let ends = Ends::default();
+        let server = Server::builder()
+            .listener(ListenerSpec::unix("api", &path))
+            .workers(workers)
+            .observer(ends.clone())
+            .serve(WsApp(messages))
+            .unwrap();
+        let mut s = UnixStream::connect(&path).unwrap();
+        let start = Instant::now();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let hs = ClientHandshake::with_nonce(*b"serve-net-nonce!");
+        let mut req = Vec::new();
+        hs.write_request("localhost", "/ws", &mut req).unwrap();
+        s.write_all(&req).unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let end = loop {
+            if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "no 101");
+            got.extend_from_slice(&buf[..n]);
+        };
+        assert!(got.starts_with(b"HTTP/1.1 101"));
+        let mut conn = Connection::client_with_seed([7; 32]);
+        let _ = conn.feed(&got[end..]);
+        // Bytes read after the 101, frame headers and partial frames included.
+        let mut raw = got.len() - end;
+        // When the server ends the socket early: how far the client got, and
+        // why the server says it closed (the socket buffers differ by
+        // platform, so this is what a failure on another one has to show).
+        let why = |received: usize, raw: usize, what: String| -> String {
+            let server = ends.wait(1, Duration::from_secs(3));
+            format!(
+                "{what} after {received} message bytes ({raw} raw, {:?} in) on {workers:?}, \
+                 the server ended it with {server:?}",
+                start.elapsed()
+            )
+        };
+        // Past the 2 s to the first ping, the push still queued.
+        std::thread::sleep(Duration::from_millis(2500));
+        let mut received = 0usize;
+        let mut echoed = false;
+        let mut asked = false;
+        while !echoed {
+            match conn.poll() {
+                Ok(Event::Binary(b)) => received += b.len(),
+                Ok(Event::Text(t)) => {
+                    assert_eq!(t, "still here");
+                    echoed = true;
+                }
+                Ok(Event::NeedInput) => {
+                    // Pongs and the client's own messages.
+                    let out = conn.output().to_vec();
+                    s.write_all(&out).unwrap();
+                    conn.advance_output(out.len());
+                    if received == messages * 10_000 && !asked {
+                        conn.send_text("still here").unwrap();
+                        asked = true;
+                        continue;
+                    }
+                    match s.read(&mut buf) {
+                        Ok(n @ 1..) => {
+                            raw += n;
+                            let _ = conn.feed(&buf[..n]);
+                        }
+                        other => panic!("{}", why(received, raw, format!("cut ({other:?})"))),
+                    }
+                }
+                Ok(Event::Close(f)) => panic!("{}", why(received, raw, format!("closed ({f:?})"))),
+                Ok(_) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert_eq!(received, messages * 10_000);
+        drop(s);
+        let ends = ends.wait(1, Duration::from_secs(10));
+        assert_eq!(ends.len(), 1);
+        assert!(!matches!(ends[0], EndReason::Transport(_)), "{:?}", ends[0]);
+        let _ = server.drain(Duration::from_secs(2));
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 #[cfg(feature = "h2")]
 #[path = "support/h2c.rs"]
 mod h2c;

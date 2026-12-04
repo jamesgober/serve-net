@@ -149,7 +149,7 @@ Every cost is a target on reference hardware. Numbers marked **[est.]** are esti
 |---|---|---|---|
 | (none) | always | the server, listeners, ingress, profiles, limits, hooks, snapshots, the engine and family traits | `0.3.0` |
 | `http1` | on | the HTTP family over http-net: `HttpService`, `HttpRequest`, `HttpReply`, `engine::Http1`, the Tier 1 functions `http` and `http_behind_proxy`, `testing` | `0.3.0` |
-| `fastcgi` | off | FastCGI over fcgi-net: `engine::FastCgi`, `fastcgi`, `Ingress::FastCgi` (implies the HTTP family types) | `0.11.0` |
+| `fastcgi` | off | FastCGI over fcgi-net: `engine::FastCgi`, `fastcgi`, `Ingress::FastCgi` (implies the HTTP family types) | `0.12.0` |
 | `ws` | off | WebSocket upgrades over ws-net: `UpgradeTarget::WebSocket`, `WebSocketTarget`, `WebSocketService`, `WebSocketConn`, `WsMessage`, `WsSendError`, the `ws_net` re-export (implies `http1`) | `0.6.0` |
 | `h2` | off | HTTP/2 over h2-net: ALPN `h2` under `EngineChoice::Http1OrH2ByAlpn` | `0.9.0`, on h2-net 0.3.1 |
 
@@ -308,7 +308,7 @@ A FastCGI responder for Apache (`mod_fcgid`, `mod_proxy_fcgi`) or nginx (`fastcg
 
 | Grade | Tier | Version | Feature |
 |---|---|---|---|
-| P1 | 1 | `0.11.0` | `fastcgi` |
+| P1 | 1 | `0.12.0` | `fastcgi` |
 
 Errors: `ServeError::Inherited` ("descriptor 0 is not a listening socket: the process was not started by a FastCGI process manager; use FastCgiListen::Tcp or Unix"), `ServeError::Bind`, `ServeError::Config` (`PublicBind`). `DescriptorZero` and `Unix` are Unix only (mod_fcgid on Windows uses named pipes, after `1.0.0`).
 
@@ -697,11 +697,13 @@ pub struct DrainReport {
     pub refused_while_draining: u64,    // requests refused because the server was draining
     pub elapsed: Duration,
     pub deadline_hit: bool,
-    pub stuck: bool,                    // 0.8.0: net-io's shutdown had not returned 5 s past the deadline
+    pub stuck: bool,                    // 0.8.0: a worker was left behind (0.11.0: as net-io reports it)
 }
 ```
 
-`drain` waits at most 5 s past its deadline for net-io's shutdown (0.8.0). A worker that never comes back (a service that never returns) leaves `stuck` set and its threads behind; the process should exit. Cost: one thread for the shutdown, once per drain. P0, Tier 2, `0.3.0`.
+`drain` returns about 2 s past its deadline even when a worker never comes back (a service that never returns): net-io leaves that thread behind and counts it, and `stuck` is set (0.11.0; before, serve-net's own bound of 5 s set it). serve-net still waits at most 5 s past the deadline for net-io's shutdown, for what net-io does not bound (a gate's `admit` that never returns). With `stuck` set the process should exit. Cost: one thread for the shutdown, once per drain. P0, Tier 2, `0.3.0`.
+
+A drain that reaches a connection between requests (0.11.0): HTTP/1.1 closes it; a WebSocket sends its 1001 Close and closes once the client answers; HTTP/2 sends GOAWAY with `NO_ERROR` and closes once its streams are done. Both are bounded by the drain deadline. A connection accepted as the drain began that has sent nothing yet still gets its first request answered, within net-io's `first_request_grace` (1 s by default; set it through `transport_limits`).
 
 ### `ListenerInfo`, `ListenerState`
 
@@ -787,7 +789,7 @@ impl ListenerSpec {
     pub fn tcp<A: ToSocketAddrs>(name: &str, addr: A) -> Self;
     pub fn unix(name: &str, path: impl Into<PathBuf>) -> Self;                     // P1, 0.4.0
     pub fn inherited(name: &str) -> Self;                                           // P1, 0.4.0
-    pub fn fastcgi_descriptor_zero(name: &str) -> Self;                             // P1, 0.11.0, Unix
+    pub fn fastcgi_descriptor_zero(name: &str) -> Self;                             // P1, 0.12.0, Unix
     pub fn handed_off(name: &str, listener: net_io::ListenerHandle) -> Self;        // P0, 0.4.0
 }
 ```
@@ -830,6 +832,7 @@ impl ListenerSpec {
     pub fn listen_options(self, options: net_io::ListenOptions) -> Self; // reuse port, IPv6-only, buffers, defer accept
     pub fn transport_limits(self, limits: net_io::Limits) -> Self;       // net-io values for this listener only
     pub fn max_connections(self, n: u32) -> Self;                        // soft cap for this listener
+    pub fn workers(self, n: u16) -> Self;                                // 0.11.0, reactor only
     pub fn allow_public_bind(self, reason: &'static str) -> Self;
     pub fn allow_sni_mismatch(self, reason: &'static str) -> Self;      // 0.8.0, TLS listeners
     pub fn allow_broad_trust(self, reason: &'static str) -> Self;
@@ -850,6 +853,7 @@ impl ListenerSpec {
 | `listen_options` | net-io's socket options for this listener | P1 | 3 | `0.3.0` |
 | `transport_limits` | net-io limits for this listener, on top of the server's `transport_limits` | P2 | 3 | `0.3.0` |
 | `max_connections` | the listener's soft connection cap ([connection caps](#limits)) | P0 | 2 | `0.3.0` |
+| `workers` | on the reactor, `n` workers of the listener's own besides the server's: its connections run only there and no other listener's do, so a flood on a public listener cannot take an admin listener's threads. Refused on the blocking driver and for 0 (`ListenerWorkers`); fixed at start, so a reload that adds or changes it is refused. Cost: `n` threads and event loops | P1 | 2 | `0.11.0` |
 | `allow_public_bind` | permits a proxy or FastCGI listener on a public or unspecified address; the reason is required, kept in `ListenerInfo`, and reported to the observer at `open` | P0 | 2 | `0.3.0` |
 | `allow_sni_mismatch` | serves a request whose `Host` names another host than the server name the client asked the TLS layer for; by default such a request is answered `421 Misdirected Request` before `head` runs (T-42). The names are compared without letter case, a port, or one trailing dot; a connection that sent no server name, or a request without a host, is not checked. Turn the check off only when every host behind the listener has the same TLS policy | P0 | 2 | `0.8.0` |
 | `allow_broad_trust` | permits trust entries broader than /8 (IPv4) or /32 (IPv6); a /0 entry is never allowed | P1 | 2 | `0.3.0` |
@@ -915,7 +919,7 @@ pub enum Ingress {
     DirectTls,                                  // P0, 0.4.0: the same over TLS (net-io's TLS seam)
     Proxy(ProxySource),                         // behind a reverse proxy or load balancer
     Unix(UnixPeerTrust, Option<ProxySource>),   // P1, 0.4.0: None means the local peer is the client
-    FastCgi(FastCgiIngress),                    // P1, 0.11.0, feature fastcgi
+    FastCgi(FastCgiIngress),                    // P1, 0.12.0, feature fastcgi
 }
 impl Default for Ingress;   // Direct
 ```
@@ -932,7 +936,7 @@ How clients reach a listener, and therefore where the real client comes from. Ex
 
 | Grade | Tier | Version |
 |---|---|---|
-| P0 | 2 | `0.3.0` (`Direct`, `Proxy` with forwarded headers); `0.4.0` (`DirectTls`, `Proxy` with PROXY protocol, `Unix`); `0.11.0` (`FastCgi`) |
+| P0 | 2 | `0.3.0` (`Direct`, `Proxy` with forwarded headers); `0.4.0` (`DirectTls`, `Proxy` with PROXY protocol, `Unix`); `0.12.0` (`FastCgi`) |
 
 Errors (at `build`): `ForwardedOnDirect`, `TwoClientSources`, `PublicBind`, `TrustEmpty`, `TrustWildcard`, `TrustTooBroad`, `FastCgiTrust`, `TlsOnFastCgi`, `TlsWithoutAcceptor`, `PeerCredentialsUnavailable`.
 
@@ -1038,7 +1042,7 @@ impl FastCgiIngress {
 }
 ```
 
-The FastCGI ingress options. `REMOTE_ADDR` is believed only because only trusted front ends can connect (rule `FastCgiTrust` refuses an empty list on TCP). P1, Tier 2, `0.11.0`, feature `fastcgi`.
+The FastCGI ingress options. `REMOTE_ADDR` is believed only because only trusted front ends can connect (rule `FastCgiTrust` refuses an empty list on TCP). P1, Tier 2, `0.12.0`, feature `fastcgi`.
 
 ---
 
@@ -1249,7 +1253,7 @@ The compiled, immutable table, published through a [`Snapshot`](#snapshot) so a 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EngineChoice {
     #[default] Http1,
-    FastCgi,                                       // P1, 0.11.0
+    FastCgi,                                       // P1, 0.12.0
     Http1OrH2ByAlpn,                               // P1, 0.7.0 (h2 with feature h2)
     Custom { alpn: &'static [&'static str] },      // a family given to bind_family; ALPN ids it serves
 }
@@ -1734,7 +1738,7 @@ After the switch the target's `WebSocketService` is called on the worker: `opene
 
 Sends go into ws-net's output and leave when the call returns. Output is bounded: past `max_pending_output` a send returns `WsSendError::Full`, and the connection stops reading until the client takes what is queued, so a client that does not read holds back its own input, not the server's memory.
 
-Not yet: sending from another thread (server push) and a 1001 Close at the start of a drain both need net-io to wake a connection that waits for input; net-io 0.5 delivers wakes only to parked connections (asked of net-io). Until then a drain closes an open WebSocket without a Close frame (the client sees 1006), and a service sends only from its own calls.
+A drain closes an open WebSocket with 1001: it is woken to send the Close at once, and net-io's drain keeps it open until the client answers or the drain deadline passes (0.11.0; before, the drain waited at most 250 ms for the Close to leave and then closed the connection).
 
 | Grade | Tier | Version | Cost |
 |---|---|---|---|
@@ -2384,7 +2388,7 @@ pub enum RuleId {
     PublicBind, ForwardedOnDirect, FastCgiTrust, TrustWildcard, TrustTooBroad, TwoClientSources,
     TrustEmpty, TrustParse, WorldWritableSocket, PeerCredentialsUnavailable, DuplicateName, BadName,
     ProfileIdReserved, ProfileGap, UnknownProfile, DeadlineOrder, DeadlineRange, ZeroCap, DuplicateBind,
-    DriverUnavailable, ReloadWorkers, DrainRange, AlpnWithoutTls, TlsOnFastCgi, SchemeTrustWithoutSource, AnyLocalPeerForwarded,
+    DriverUnavailable, ReloadWorkers, ListenerWorkers, DrainRange, AlpnWithoutTls, TlsOnFastCgi, SchemeTrustWithoutSource, AnyLocalPeerForwarded,
     AddressResolve, TlsWithoutAcceptor, BadHeaderName, IngressNeedsHttp, ReserveOverflow, TooMany,
     EngineFamily,
     // warnings
@@ -2414,6 +2418,7 @@ impl RuleId { pub const fn as_str(self) -> &'static str; }   // stable snake_cas
 | `DuplicateBind` | two listeners on one address or path | none |
 | `DriverUnavailable`, `ReloadWorkers` | a driver this build or platform lacks; a reload that changes `Workers` | restart instead |
 | `ReloadListener` | a reload that changes PROXY trust or TLS on a listener that keeps its socket (`0.4.0`), or the transport limits net-io enforces on it (`0.8.0`: `write_stall`, `min_rate`, `max_pending_output`, `linger`, keep-alive idle, the read timeout, its hard and per-source caps) | a new listener name, or restart |
+| `ListenerWorkers` | `ListenerSpec::workers` on the blocking driver, or 0 of them, or a reload that adds or changes them (`0.11.0`) | none |
 | `DrainRange` | a drain deadline of 0 or above 1 h | none |
 | `AlpnWithoutTls`, `TlsOnFastCgi`, `TlsWithoutAcceptor` | ALPN without TLS; TLS on FastCGI; TLS with no acceptor | none |
 | `SchemeTrustWithoutSource` | `trust_scheme` or `trust_host` where no source can carry them (a single-address header, PROXY v1) | none |

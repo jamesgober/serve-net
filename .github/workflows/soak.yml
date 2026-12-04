@@ -1,0 +1,109 @@
+name: Soak
+
+# The 24 h soak (NFR-18) on CI: `compare soak` runs serve-net's soak server
+# under a rate-limited mix (keep-alive GETs, 256 KiB replies, POST bodies,
+# churn, malformed requests) and checks every minute for unexpected answers,
+# transient failures, and growth in memory or descriptors. A job ends at 6
+# hours, so a 24 h soak is a chain: each run soaks for `minutes`, takes the
+# logs of the runs before it (`seed_run`), and starts the next run itself
+# until `remaining` is used up. One long job at a time. Each run is a fresh
+# process: growth is checked within every run, and the runs' steady levels
+# are compared in the summary.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit, tag, or branch to soak"
+        required: true
+        default: "main"
+      minutes:
+        description: "Minutes per run (at most 330: a job ends at 6 hours)"
+        required: true
+        default: "330"
+      remaining:
+        description: "Minutes still to soak, this run included"
+        required: true
+        default: "1440"
+      seed_run:
+        description: "Id of the previous Soak run in the chain (empty for the first)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: soak
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  soak:
+    name: Soak ${{ inputs.minutes }} min (${{ inputs.remaining }} remaining)
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The commit soaked
+        run: git log -1 --format='%H %s' | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build
+        working-directory: compare
+        run: cargo build --release -q
+      - name: Take the logs of the runs before
+        if: inputs.seed_run != ''
+        uses: actions/download-artifact@v5
+        with:
+          name: soak-logs
+          path: ${{ runner.temp }}/soak
+          run-id: ${{ inputs.seed_run }}
+          github-token: ${{ github.token }}
+      - name: Soak
+        working-directory: compare
+        env:
+          SOAK_DIR: ${{ runner.temp }}/soak
+        run: |
+          # A failed soak must fail the job, not vanish behind `tee`.
+          set -o pipefail
+          ulimit -n 65536 || ulimit -n "$(ulimit -Hn)"
+          mkdir -p "$SOAK_DIR"
+          minutes="${{ inputs.minutes }}"
+          if [ "${{ inputs.remaining }}" -lt "$minutes" ]; then minutes="${{ inputs.remaining }}"; fi
+          hours=$(awk "BEGIN { print $minutes / 60 }")
+          target/release/serve-net-compare soak "$hours" | tee "$SOAK_DIR/run-${{ github.run_id }}.log"
+          tail -n 1 "$SOAK_DIR/run-${{ github.run_id }}.log" > "$SOAK_DIR/summary-${{ github.run_id }}.txt"
+      - name: Summary of every run so far
+        if: always()
+        run: |
+          {
+            echo '### Soak runs so far'
+            echo '```'
+            for f in "$RUNNER_TEMP"/soak/summary-*.txt; do
+              [ -f "$f" ] || continue
+              echo "== $(basename "$f")"
+              cat "$f"
+            done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: soak-logs
+          path: ${{ runner.temp }}/soak/
+          retention-days: 30
+      - name: Start the next run
+        if: success() && fromJSON(inputs.remaining) > fromJSON(inputs.minutes)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run soak.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            -f ref="${{ inputs.ref }}" -f minutes="${{ inputs.minutes }}" \
+            -f remaining="$(( ${{ inputs.remaining }} - ${{ inputs.minutes }} ))" \
+            -f seed_run="${{ github.run_id }}"

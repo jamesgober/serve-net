@@ -599,7 +599,7 @@ fn test_t26_deferrals_past_the_per_worker_cap_are_refused() {
     let _ = server.drain(Duration::from_secs(2));
 }
 
-/// A worker that never comes back cannot hang `drain`: it returns about 5 s
+/// A worker that never comes back cannot hang `drain`: it returns about 2 s
 /// past its deadline with `stuck` set (D-111).
 #[test]
 fn test_drain_returns_when_a_worker_is_stuck() {
