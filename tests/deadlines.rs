@@ -262,6 +262,7 @@ fn test_ws_a_member_that_pauses_reading_is_not_cut_by_the_ping_timer() {
             .serve(WsApp)
             .unwrap();
         let mut s = UnixStream::connect(&path).unwrap();
+        let start = Instant::now();
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let hs = ClientHandshake::with_nonce(*b"serve-net-nonce!");
         let mut req = Vec::new();
@@ -280,6 +281,18 @@ fn test_ws_a_member_that_pauses_reading_is_not_cut_by_the_ping_timer() {
         assert!(got.starts_with(b"HTTP/1.1 101"));
         let mut conn = Connection::client_with_seed([7; 32]);
         let _ = conn.feed(&got[end..]);
+        // Bytes read after the 101, frame headers and partial frames included.
+        let mut raw = got.len() - end;
+        // When the server ends the socket early: how far the client got, and
+        // why the server says it closed (the socket buffers differ by
+        // platform, so this is what a failure on another one has to show).
+        let why = |received: usize, raw: usize, what: String| -> String {
+            let server = ends.wait(1, Duration::from_secs(3));
+            format!(
+                "{what} after {received} message bytes ({raw} raw, {:?} in) on {workers:?};                  the server ended it with {server:?}",
+                start.elapsed()
+            )
+        };
         // Past the 2 s to the first ping, the push still queued.
         std::thread::sleep(Duration::from_millis(2500));
         let mut received = 0usize;
@@ -304,12 +317,13 @@ fn test_ws_a_member_that_pauses_reading_is_not_cut_by_the_ping_timer() {
                     }
                     match s.read(&mut buf) {
                         Ok(n @ 1..) => {
+                            raw += n;
                             let _ = conn.feed(&buf[..n]);
                         }
-                        other => panic!("cut after {received} bytes: {other:?}"),
+                        other => panic!("{}", why(received, raw, format!("cut ({other:?})"))),
                     }
                 }
-                Ok(Event::Close(f)) => panic!("closed after {received} bytes: {f:?}"),
+                Ok(Event::Close(f)) => panic!("{}", why(received, raw, format!("closed ({f:?})"))),
                 Ok(_) => {}
                 Err(e) => panic!("{e:?}"),
             }

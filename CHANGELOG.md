@@ -44,6 +44,11 @@ that accepts net-io 0.8.
 - `drain` with a worker that never comes back returns about 2 s past its
   deadline, not 5 s: net-io bounds the stop itself and reports the thread
   it leaves behind, which sets `DrainReport::stuck`.
+- An idle keep-alive connection holds less: about 3.1 KB on Linux and
+  3.3 KB on Windows, down from 3.9 KB and 4.1 KB. The per-connection state
+  is allocated once at accept instead of stored inline in net-io's
+  connection table, which grows by doubling. Windows now meets the same
+  4 KiB budget as the other platforms.
 
 ## [0.10.1] - 2026-12-03
 
