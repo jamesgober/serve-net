@@ -395,9 +395,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 }
                 self.ws = Some(link);
             }
-            let step = self.upgraded_data(io, &[]).1;
-            self.shared.control.said_goodbye(self.connection);
-            return step;
+            return self.upgraded_data(io, &[]).1;
         }
         self.upgraded_data(io, &[]).1
     }

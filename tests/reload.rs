@@ -78,6 +78,39 @@ fn config(listeners: Vec<ListenerSpec>) -> ServerConfig {
     c
 }
 
+/// net-io gives a listener workers of its own only when the server starts:
+/// a reload that adds a listener with them, or changes a kept listener's, is
+/// refused and the old configuration stays.
+#[test]
+fn test_reload_refuses_a_listeners_own_workers() {
+    let a = free_addr();
+    let b = free_addr();
+    let server = Server::builder()
+        .config(config(vec![ListenerSpec::tcp("one", a)]))
+        .serve(site())
+        .unwrap();
+    let err = server
+        .reload(config(vec![
+            ListenerSpec::tcp("one", a),
+            ListenerSpec::tcp("two", b).workers(1),
+        ]))
+        .unwrap_err();
+    assert!(
+        matches!(&err, ServeError::Reload(e) if e.has(RuleId::ListenerWorkers)),
+        "{err:?}"
+    );
+    let err = server
+        .reload(config(vec![ListenerSpec::tcp("one", a).workers(1)]))
+        .unwrap_err();
+    assert!(
+        matches!(&err, ServeError::Reload(e) if e.has(RuleId::ListenerWorkers)),
+        "{err:?}"
+    );
+    assert_eq!(server.listeners().len(), 1);
+    assert!(exchange(&mut connect(a), GET).starts_with("HTTP/1.1 200"));
+    let _ = server.drain(Duration::from_secs(2));
+}
+
 #[test]
 fn test_reload_adds_and_removes_listeners() {
     let a = free_addr();

@@ -80,6 +80,7 @@ pub(crate) fn check(d: &Draft<'_>) -> Findings {
     keep_alive(Subject::Server, d.keep_alive, &mut f);
     short_idle_behind_proxy(d, &mut f);
     workers(d.workers, &mut f);
+    listener_workers(d, &mut f);
     drain(d.drain_deadline, &mut f);
     lockdown(d, &mut f);
     catch_panics(d, &mut f);
@@ -620,6 +621,28 @@ fn short_idle_behind_proxy(d: &Draft<'_>, f: &mut Findings) {
             .unwrap_or(*d.keep_alive);
         if k.on && k.idle_for(true) < Duration::from_secs(5) {
             f.warn(RuleId::ShortIdleBehindProxy, Subject::Listener(l.name.clone()), "keep-alive idle under 5 s behind a proxy: the front end may reuse a connection this server is closing and answer 502");
+        }
+    }
+}
+
+/// Workers of a listener's own: the reactor's, and at least one.
+fn listener_workers(d: &Draft<'_>, f: &mut Findings) {
+    for l in d.listeners {
+        match l.workers {
+            None => {}
+            Some(0) => f.error(
+                RuleId::ListenerWorkers,
+                Subject::Listener(l.name.clone()),
+                "a listener's own workers must be at least 1",
+                "drop ListenerSpec::workers to share the server's workers",
+            ),
+            Some(_) if d.workers.kind == DriverKind::Blocking => f.error(
+                RuleId::ListenerWorkers,
+                Subject::Listener(l.name.clone()),
+                "the blocking driver has no workers of a listener's own",
+                "use Workers::reactor, or keep threads with Budget::dedicated_workers",
+            ),
+            Some(_) => {}
         }
     }
 }

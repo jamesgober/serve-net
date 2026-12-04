@@ -338,6 +338,16 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
         handed(s, cx, &mut self.resume)
     }
 
+    fn on_drain(&mut self, cx: &mut SessionContext<'_>) -> net_io::Step {
+        let mut io = NetIo {
+            cx: &mut *cx,
+            rt: &self.rt,
+            held: &mut self.held,
+        };
+        let s = self.conn.on_drain(&mut io);
+        handed(s, cx, &mut self.resume)
+    }
+
     fn on_timeout(&mut self, cx: &mut SessionContext<'_>, which: TimeoutKind) -> net_io::Step {
         if core::mem::take(&mut self.rearm) && which == TimeoutKind::Park {
             // The park after a write found no post: on as after the write,

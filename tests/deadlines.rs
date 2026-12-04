@@ -200,6 +200,130 @@ fn test_a_reply_out_of_time_before_its_first_byte_is_a_503_to_retry() {
     }
 }
 
+/// Pushes 25 binary messages of 10,000 bytes when it opens (under the
+/// output budget, over a Unix socket's buffers); echoes texts.
+#[cfg(all(unix, feature = "ws"))]
+struct Flood;
+
+#[cfg(all(unix, feature = "ws"))]
+impl serve_net::WebSocketService for Flood {
+    fn opened(&self, _env: &Envelope, conn: &mut serve_net::WebSocketConn<'_>) {
+        for _ in 0..25 {
+            conn.send_binary(&[b'y'; 10_000]).unwrap();
+        }
+    }
+    fn message(
+        &self,
+        _env: &Envelope,
+        message: serve_net::WsMessage<'_>,
+        conn: &mut serve_net::WebSocketConn<'_>,
+    ) {
+        if let serve_net::WsMessage::Text(t) = message {
+            conn.send_text(t).unwrap();
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "ws"))]
+struct WsApp;
+
+#[cfg(all(unix, feature = "ws"))]
+impl HttpService for WsApp {
+    fn head(&self, _head: &serve_net::HttpHead<'_>, _env: &mut Envelope) -> serve_net::HeadAction {
+        serve_net::HeadAction::Upgrade(
+            serve_net::WebSocketTarget::new(Flood)
+                .ping_interval(Duration::from_secs(2))
+                .into(),
+        )
+    }
+    fn call(&self, _req: &HttpRequest<'_>, _env: &Envelope, reply: &mut HttpReply) -> Outcome {
+        reply.status(404);
+        Outcome::Done
+    }
+}
+
+/// A WebSocket member that stops reading while a push is queued, for longer
+/// than the time to the next ping (2 s): the ping's deadline used to pass
+/// inside net-io's wait to write and reset the connection. It takes every
+/// message once it reads again, answers the ping, and the socket goes on.
+#[cfg(all(unix, feature = "ws"))]
+#[test]
+fn test_ws_a_member_that_pauses_reading_is_not_cut_by_the_ping_timer() {
+    use std::os::unix::net::UnixStream;
+    use ws_net::{ClientHandshake, Connection, Event};
+    for (i, workers) in drivers().into_iter().enumerate() {
+        let path =
+            std::env::temp_dir().join(format!("serve-net-wsslow-{}-{i}.sock", std::process::id()));
+        let ends = Ends::default();
+        let server = Server::builder()
+            .listener(ListenerSpec::unix("api", &path))
+            .workers(workers)
+            .observer(ends.clone())
+            .serve(WsApp)
+            .unwrap();
+        let mut s = UnixStream::connect(&path).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let hs = ClientHandshake::with_nonce(*b"serve-net-nonce!");
+        let mut req = Vec::new();
+        hs.write_request("localhost", "/ws", &mut req).unwrap();
+        s.write_all(&req).unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let end = loop {
+            if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "no 101");
+            got.extend_from_slice(&buf[..n]);
+        };
+        assert!(got.starts_with(b"HTTP/1.1 101"));
+        let mut conn = Connection::client_with_seed([7; 32]);
+        let _ = conn.feed(&got[end..]);
+        // Past the 2 s to the first ping, the push still queued.
+        std::thread::sleep(Duration::from_millis(2500));
+        let mut received = 0usize;
+        let mut echoed = false;
+        let mut asked = false;
+        while !echoed {
+            match conn.poll() {
+                Ok(Event::Binary(b)) => received += b.len(),
+                Ok(Event::Text(t)) => {
+                    assert_eq!(t, "still here");
+                    echoed = true;
+                }
+                Ok(Event::NeedInput) => {
+                    // Pongs and the client's own messages.
+                    let out = conn.output().to_vec();
+                    s.write_all(&out).unwrap();
+                    conn.advance_output(out.len());
+                    if received == 250_000 && !asked {
+                        conn.send_text("still here").unwrap();
+                        asked = true;
+                        continue;
+                    }
+                    match s.read(&mut buf) {
+                        Ok(n @ 1..) => {
+                            let _ = conn.feed(&buf[..n]);
+                        }
+                        other => panic!("cut after {received} bytes: {other:?}"),
+                    }
+                }
+                Ok(Event::Close(f)) => panic!("closed after {received} bytes: {f:?}"),
+                Ok(_) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert_eq!(received, 250_000);
+        drop(s);
+        let ends = ends.wait(1, Duration::from_secs(10));
+        assert_eq!(ends.len(), 1);
+        assert!(!matches!(ends[0], EndReason::Transport(_)), "{:?}", ends[0]);
+        let _ = server.drain(Duration::from_secs(2));
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 #[cfg(feature = "h2")]
 #[path = "support/h2c.rs"]
 mod h2c;

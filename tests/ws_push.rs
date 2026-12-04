@@ -16,9 +16,7 @@ use serve_net::{
     Ingress, ListenerSpec, Observer, Outcome, Server, WebSocketConn, WebSocketService,
     WebSocketTarget, Workers, WsMessage, WsSendError,
 };
-use tls_net::{
-    ClientBuilder, ClientSession, Event as TlsEvent, KeySource, TlsServer, TrustAnchors,
-};
+use tls_net::{ClientSession, Event as TlsEvent, KeySource, TlsClient, TlsServer, TrustAnchors};
 use ws_net::{ClientHandshake, Connection, Event};
 
 const SITE_PEM: &[u8] = include_bytes!("data/site.pem");
@@ -148,20 +146,41 @@ enum Wire {
     },
 }
 
+/// Nothing to read yet: waits a moment so the callers' loops do not spin.
 fn quiet(e: &std::io::Error) -> bool {
-    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+    let quiet = matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+    if quiet {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    quiet
+}
+
+/// Writes all of `bytes` to a non-blocking socket. The client polls without
+/// read timeouts: on Windows a receive that times out leaves the socket in
+/// an indeterminate state, and a later send failed with error 997.
+fn put(sock: &mut TcpStream, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        match sock.write(bytes) {
+            Ok(0) => broke(&"the server closed the connection"),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => broke(&e),
+        }
+    }
 }
 
 impl Wire {
     fn connect(addr: SocketAddr, tls: bool) -> Wire {
         let sock = TcpStream::connect(addr).unwrap();
         sock.set_nodelay(true).unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(2)))
-            .unwrap();
+        sock.set_nonblocking(true).unwrap();
         if !tls {
             return Wire::Plain(sock);
         }
-        let client = ClientBuilder::new()
+        let client = TlsClient::builder()
             .trust(TrustAnchors::from_pem(CA_PEM).unwrap())
             .build()
             .unwrap();
@@ -188,13 +207,13 @@ impl Wire {
 
     fn send(&mut self, bytes: &[u8]) {
         match self {
-            Wire::Plain(s) => s.write_all(bytes).unwrap_or_else(|e| broke(&e)),
+            Wire::Plain(s) => put(s, bytes),
             Wire::Tls {
                 sock, session, out, ..
             } => {
                 for chunk in bytes.chunks(8 * 1024) {
                     let n = session.encrypt(chunk, out).unwrap_or_else(|e| broke(&e));
-                    sock.write_all(&out[..n]).unwrap_or_else(|e| broke(&e));
+                    put(sock, &out[..n]);
                 }
             }
         }
@@ -238,8 +257,7 @@ impl Wire {
                         _ => {}
                     }
                     if written > 0 {
-                        sock.write_all(&out[..written])
-                            .unwrap_or_else(|e| broke(&e));
+                        put(sock, &out[..written]);
                     }
                     inbuf.copy_within(consumed..*filled, 0);
                     *filled -= consumed;

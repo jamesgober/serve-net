@@ -61,6 +61,8 @@ pub struct ListenerSpec {
     pub(crate) handle: Option<net_io::ListenerHandle>,
     pub(crate) listen_options: Option<net_io::ListenOptions>,
     pub(crate) transport: Option<net_io::Limits>,
+    /// Reactor workers of this listener's own.
+    pub(crate) workers: Option<u16>,
 }
 
 /// A Unix socket file's permissions.
@@ -122,6 +124,7 @@ impl ListenerSpec {
             handle: None,
             listen_options: None,
             transport: None,
+            workers: None,
         }
     }
 
@@ -230,6 +233,17 @@ impl ListenerSpec {
     /// own limits is set on top.
     pub fn transport_limits(mut self, limits: net_io::Limits) -> Self {
         self.transport = Some(limits);
+        self
+    }
+
+    /// On the reactor, `n` workers of this listener's own besides the
+    /// server's: its connections run only there and no other listener's do,
+    /// so a flood on a public listener cannot take an admin listener's
+    /// threads. Reactor only (`RuleId::ListenerWorkers` on the blocking
+    /// driver, or for 0), and fixed when the server starts: a reload cannot
+    /// add or change it. Each worker is a thread and an event loop.
+    pub fn workers(mut self, n: u16) -> Self {
+        self.workers = Some(n);
         self
     }
 

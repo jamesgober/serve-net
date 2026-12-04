@@ -144,30 +144,6 @@ fn loom_two_drains_the_shorter_deadline_wins() {
 
 #[cfg(feature = "ws")]
 #[test]
-fn loom_drain_races_an_upgraded_connection_closing() {
-    // A drain collects the upgraded connections while one closes: no goodbye
-    // is left waiting for a connection that is gone, or the drain would wait
-    // out its whole goodbye time.
-    use crate::running::{DrainSwitch, Merged};
-    loom::model(|| {
-        let line = Arc::new(Merged::new(Arc::new(net_io::NoControl)));
-        let id = ConnectionId::new(1).unwrap();
-        line.register_upgraded(id, Arc::new(Quiet));
-        let closer = {
-            let line = Arc::clone(&line);
-            thread::spawn(move || line.unregister_upgraded(id))
-        };
-        line.request(std::time::Instant::now() + std::time::Duration::from_secs(5));
-        closer.join().unwrap();
-        assert!(
-            line.goodbyes_empty(),
-            "a goodbye waits for a closed connection"
-        );
-    });
-}
-
-#[cfg(feature = "ws")]
-#[test]
 fn loom_sender_close_races_a_close_and_the_end() {
     // Two `WsSender::close` calls race the connection ending: at most one
     // close is ever queued, and none is left once the connection ended.

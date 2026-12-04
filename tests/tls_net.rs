@@ -13,7 +13,7 @@ use serve_net::{
     ConnectionId, EndReason, EngineChoice, Ingress, ListenerSpec, Observer, Profile, ProfileId,
     RuleId, Scheme, Server,
 };
-use tls_net::{Alpn, ClientBuilder, ClientSession, Event, KeySource, TlsServer, TrustAnchors};
+use tls_net::{Alpn, ClientSession, Event, KeySource, TlsClient, TlsServer, TrustAnchors};
 
 const SITE_PEM: &[u8] = include_bytes!("data/site.pem");
 const SITE_KEY: &[u8] = include_bytes!("data/site.key");
@@ -81,7 +81,7 @@ impl Client {
 
     /// As `connect`, asking for `sni` in the handshake.
     fn connect_as(addr: SocketAddr, alpn: &[Alpn], sni: &str) -> Client {
-        let tls = ClientBuilder::new()
+        let tls = TlsClient::builder()
             .trust(TrustAnchors::from_pem(CA_PEM).unwrap())
             .alpn(alpn)
             .build()

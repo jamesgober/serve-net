@@ -1181,6 +1181,20 @@ mod imp {
             .unwrap_or(Step::Close)
         }
 
+        /// A drain reached the connection between exchanges: a GOAWAY, and
+        /// the connection closes once its streams are done (or at the drain
+        /// deadline). A drain serve-net was not told of closes it as before.
+        pub(crate) fn h2_drain<I: Io>(&mut self, io: &mut I) -> Step {
+            self.with_link(|this, link| {
+                this.h2_control(link);
+                if !(link.shutting_down || link.closing) {
+                    return Step::Close;
+                }
+                this.h2_flush(io, link)
+            })
+            .unwrap_or(Step::Close)
+        }
+
         /// Takes a deferred reply from the stream's slot, if it is there.
         fn h2_take_completion<I: Io>(
             &mut self,
@@ -1384,6 +1398,9 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         (input.len(), Step::Close)
     }
     pub(crate) fn h2_wake<I: Io>(&mut self, _io: &mut I, _token: u32, _value: u64) -> Step {
+        Step::Close
+    }
+    pub(crate) fn h2_drain<I: Io>(&mut self, _io: &mut I) -> Step {
         Step::Close
     }
     pub(crate) fn h2_peer_closed<I: Io>(&mut self, _io: &mut I) -> Step {

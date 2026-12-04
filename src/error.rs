@@ -61,6 +61,9 @@ pub enum RuleId {
     ReloadWorkers,
     /// A reload that changes what net-io fixed at bind: PROXY trust or TLS.
     ReloadListener,
+    /// Workers of a listener's own on the blocking driver, 0 of them, or
+    /// added or changed by a reload.
+    ListenerWorkers,
     /// A drain deadline of 0 or above 1 h.
     DrainRange,
     /// ALPN engine choice on a listener without TLS.
@@ -148,6 +151,7 @@ impl RuleId {
             RuleId::BadHeaderName => "bad_header_name",
             RuleId::IngressNeedsHttp => "ingress_needs_http",
             RuleId::ReserveOverflow => "reserve_overflow",
+            RuleId::ListenerWorkers => "listener_workers",
             RuleId::TooMany => "too_many",
             RuleId::DeclaredSchemeHttp => "declared_scheme_http",
             RuleId::MinRateOff => "min_rate_off",

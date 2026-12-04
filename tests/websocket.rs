@@ -473,6 +473,39 @@ fn test_ws_drain_closes_the_connection() {
     assert_eq!(*seen.closed.lock().unwrap(), vec![Some(1001)]);
 }
 
+/// A drain keeps an idle socket open for the close handshake: the 1001 goes
+/// out, and the connection closes when the client answers (here 600 ms
+/// later), not as soon as the goodbye has left. On both drivers.
+#[test]
+fn test_ws_drain_waits_for_the_clients_close() {
+    for workers in [
+        serve_net::Workers::reactor(1),
+        serve_net::Workers::blocking(4),
+    ] {
+        let seen = Arc::new(Seen::default());
+        let app = App {
+            seen: Arc::clone(&seen),
+            echo: Arc::new(Echo(Arc::clone(&seen))),
+        };
+        let server = Server::builder()
+            .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
+            .workers(workers)
+            .serve(app)
+            .unwrap();
+        let (_, mut c) = Client::open(server.local_addr().unwrap(), "/ws", &[], b"").unwrap();
+        assert_eq!(c.next(), Some(Got::Text("hello".into())));
+        let drain = std::thread::spawn(move || server.drain(Duration::from_secs(5)));
+        assert_eq!(c.next(), Some(Got::Close(Some(1001))));
+        std::thread::sleep(Duration::from_millis(600));
+        c.flush(); // the client's close
+        assert_eq!(c.next(), None);
+        let report = drain.join().unwrap();
+        assert_eq!((report.graceful, report.killed), (1, 0), "{report:?}");
+        assert!(report.elapsed >= Duration::from_millis(600), "{report:?}");
+        assert_eq!(*seen.closed.lock().unwrap(), vec![Some(1001)]);
+    }
+}
+
 #[test]
 fn test_ws_plain_requests_still_served() {
     let (_seen, _server, addr) = start();

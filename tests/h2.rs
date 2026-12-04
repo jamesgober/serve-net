@@ -19,7 +19,7 @@ use serve_net::{
     HttpService, Ingress, ListenerSpec, Observer, Outcome, Profile, ProfileId, ReplyToken, Scheme,
     Server,
 };
-use tls_net::{Alpn, ClientBuilder, ClientSession, Event, KeySource, TlsServer, TrustAnchors};
+use tls_net::{Alpn, ClientSession, Event, KeySource, TlsClient, TlsServer, TrustAnchors};
 
 const SITE_PEM: &[u8] = include_bytes!("data/site.pem");
 const SITE_KEY: &[u8] = include_bytes!("data/site.key");
@@ -148,7 +148,7 @@ struct H2 {
 
 impl H2 {
     fn connect(addr: SocketAddr) -> H2 {
-        let tls = ClientBuilder::new()
+        let tls = TlsClient::builder()
             .trust(TrustAnchors::from_pem(CA_PEM).unwrap())
             .alpn(&[Alpn::H2])
             .build()
