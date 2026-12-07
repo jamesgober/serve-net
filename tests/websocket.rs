@@ -529,6 +529,54 @@ fn test_ws_plain_requests_still_served() {
     assert!(String::from_utf8_lossy(&buf[..n]).ends_with("plain"));
 }
 
+/// D-131: shedding takes a connection that never spoke, never a WebSocket
+/// (or a keep-alive connection), however long it stays quiet.
+#[test]
+fn test_ws_an_open_websocket_is_never_shed() {
+    let seen = Arc::new(Seen::default());
+    let app = App {
+        seen: Arc::clone(&seen),
+        echo: Arc::new(Echo(Arc::clone(&seen))),
+    };
+    let server = Server::builder()
+        .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
+        .limits(
+            serve_net::Limits::new()
+                .max_connections(2)
+                .silent_grace(Some(Duration::from_millis(100))),
+        )
+        .serve(app)
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let (_, mut ws) = Client::open(addr, "/ws", &[], b"").unwrap();
+    let _silent = TcpStream::connect(addr).unwrap();
+    wait_for("both connections open", || {
+        server.stats().transport.open == 2
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let get = |what: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"GET /plain HTTP/1.1\r\nHost: a\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        let n = s.read(&mut buf).unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        assert!(text.starts_with(what), "{text}");
+        s
+    };
+    // The silent connection makes room.
+    let _kept = get("HTTP/1.1 200");
+    assert_eq!(server.stats().shed_silent, 1);
+    // Now a WebSocket and a keep-alive connection fill the cap.
+    std::thread::sleep(Duration::from_millis(300));
+    drop(get("HTTP/1.1 503"));
+    assert_eq!(server.stats().shed_silent, 1);
+    assert_eq!(ws.next(), Some(Got::Text("hello".into())));
+    ws.send_text("still here");
+    assert_eq!(ws.next(), Some(Got::Text("still here".into())));
+}
+
 /// Denies every service call once revoked.
 struct Revoke(Arc<AtomicBool>);
 

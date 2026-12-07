@@ -455,6 +455,10 @@ pub enum EndReason {
     IngressRefused,
     /// A soft connection cap was full.
     CapacityRefused,
+    /// Closed before its first full request head, past
+    /// [`Limits::silent_grace`](crate::Limits::silent_grace), to make room
+    /// for a new connection when a soft connection cap was full.
+    ShedSilent,
     /// Admission refused a request.
     Shed,
     /// `Checkpoint` denied a request.
@@ -494,6 +498,7 @@ impl EndReason {
             EndReason::ProtocolError => "protocol_error",
             EndReason::IngressRefused => "ingress_refused",
             EndReason::CapacityRefused => "capacity_refused",
+            EndReason::ShedSilent => "shed_silent",
             EndReason::Shed => "shed",
             EndReason::Denied => "denied",
             EndReason::CheckpointKill => "checkpoint_kill",

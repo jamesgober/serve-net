@@ -44,6 +44,7 @@ The service is given at `bind` because net-io needs the session factory when it 
 | `config/` | listeners, ingress, profiles, limits, workers, and `validate.rs` (one function per rule) |
 | `conn/mod.rs` | `Conn`, the per-connection state machine, written against a small `Io` trait instead of net-io so tests drive it with scripted input and a manual clock |
 | `conn/session.rs` | `ServeSession` and `Factory`: the machine as a net-io `Session`, and the soft connection caps checked at open |
+| `conn/seat.rs` | The soft caps, the seat a connection holds under them, and the per-worker list of connections that have not spoken yet, which a full cap sheds from (D-131) |
 | `conn/upgraded.rs` | the machine after a protocol switch (WebSocket) |
 | `engine/` | the `Engine` and `Family` traits, `OutBuf`, refusals, and the HTTP/1.1 engine over http-net |
 | `http.rs` | the HTTP family: `HttpHead`, `HttpRequest`, `HttpReply`, `HttpService`, and the forwarded-header resolution at the head |

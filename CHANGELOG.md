@@ -13,6 +13,27 @@
 
 ---
 
+## [0.11.1] - 2026-12-07
+
+### Added
+
+- `Limits::silent_grace`: when a soft connection cap is full, a new
+  connection now sheds the oldest connection under that cap that has not
+  sent a full request head and was accepted more than the grace ago, and
+  is served, instead of being refused with a 503 while those connections
+  sit until `head_timeout`. Default 1 s; `None` turns it off. A connection
+  with a request in progress, a reply going out, a WebSocket, or one
+  between keep-alive requests is never shed.
+- `Stats::shed_silent` counts the connections shed this way (they count
+  in `Stats::shed` too), and they end with `EndReason::ShedSilent`.
+
+### Fixed
+
+- A connection's seat under the soft caps comes back before
+  `Observer::connection_ended` reports its end. Before, an observer could
+  see the end while the seat was still counted, and a client arriving
+  just then could be refused.
+
 ## [0.11.0] - 2026-12-04
 
 serve-net now runs on net-io 0.8 and ws-net 0.10. Both are re-exported
@@ -742,7 +763,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.1...HEAD
+[0.11.1]: https://github.com/jamesgober/serve-net/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/jamesgober/serve-net/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/jamesgober/serve-net/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/jamesgober/serve-net/compare/v0.9.0...v0.10.0
