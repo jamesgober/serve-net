@@ -37,9 +37,8 @@ mod imp {
     use crate::service::{BodyPolicy, Outcome, RequestEnd};
     use crate::stats::Count;
 
-    /// WebSocket over HTTP/2 (RFC 8441).
+    /// WebSocket over HTTP/2 (RFC 8441), in `h2/imp/ws.rs`.
     #[cfg(feature = "ws")]
-    #[path = "../../h2_ws.rs"]
     mod ws;
 
     /// Exchanges kept for reuse after their stream ends.
