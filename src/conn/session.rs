@@ -190,6 +190,11 @@ pub(crate) struct ServeSession<F: Family, S: Service<F>, H: Hooks> {
     /// Given back in `on_close`, before the end is reported, so an observer
     /// that saw the end never meets a cap still counting this connection.
     seat: Option<SeatGuard>,
+    /// The close reason serve-net's timeout table gave a timeout that closed
+    /// the connection directly; `on_close` checks net-io gave the same, since
+    /// net-io's own table (`CloseReason::for_timeout`) is crate-private.
+    #[cfg(debug_assertions)]
+    timeout_close: Option<CloseReason>,
 }
 
 impl<F: Family, S: Service<F>, H: Hooks> ServeSession<F, S, H> {
@@ -309,7 +314,12 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
             self.resume = Some(Step::Close);
             return net_io::Step::Write;
         }
-        handed(s, cx, &mut self.resume)
+        let out = handed(s, cx, &mut self.resume);
+        #[cfg(debug_assertions)]
+        if let (Timeout::Transport(r), net_io::Step::Close | net_io::Step::Abort) = (which, &out) {
+            self.timeout_close = Some(r);
+        }
+        out
     }
 
     fn on_peer_closed(&mut self, cx: &mut SessionContext<'_>) -> net_io::Step {
@@ -330,6 +340,13 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
     }
 
     fn on_close(&mut self, _info: &ConnectionInfo, reason: CloseReason) {
+        #[cfg(debug_assertions)]
+        if let Some(ours) = self.timeout_close.take() {
+            if ours != reason {
+                eprintln!("serve-net: timeout closed as {reason:?}, serve-net's table says {ours:?}");
+            }
+            assert_eq!(ours, reason, "serve-net's timeout table differs from net-io's");
+        }
         if self.seat.take().is_some_and(|s| s.0.release()) {
             self.conn.shed_silent();
         }
@@ -493,6 +510,8 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> Factory<F, S, H> {
             rearm: false,
             held: None,
             seat: Some(SeatGuard(seat)),
+            #[cfg(debug_assertions)]
+            timeout_close: None,
         })
     }
 }

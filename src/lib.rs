@@ -32,9 +32,6 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
-// Without the HTTP family the forwarded-header walk and the HTTP head context
-// have no reader: a custom family brings its own.
-#![cfg_attr(not(feature = "http1"), allow(dead_code))]
 
 mod client;
 mod config;
@@ -42,6 +39,7 @@ mod conn;
 pub mod engine;
 mod envelope;
 mod error;
+#[cfg(feature = "http1")]
 mod forwarded;
 mod health;
 mod hooks;

@@ -386,6 +386,7 @@ pub(crate) struct Conn<F: Family, S: Service<F>, H: Hooks> {
 
 impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     /// A connection on `listener`, whose client (before forwarded facts) is `client`.
+    #[cfg(feature = "http1")]
     pub(crate) fn new(
         shared: Arc<Shared<F, S, H>>,
         listener: usize,
@@ -1286,9 +1287,12 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             let listener = tables.listeners.get(self.listener).and_then(Option::as_ref);
             let cx = HeadContext {
                 client: &self.client,
+                #[cfg(feature = "http1")]
                 proxy: listener.and_then(|l| l.proxy.as_ref()),
+                #[cfg(feature = "http1")]
                 declared_scheme: listener.map_or(Scheme::Http, |l| l.declared_scheme),
                 resolved: None,
+                #[cfg(feature = "http1")]
                 proxy_facts: self.proxy_facts.as_deref(),
                 tls: self.tls.as_deref(),
                 sni_check: listener.is_none_or(|l| l.sni_check),
@@ -1414,9 +1418,12 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 .and_then(Option::as_ref);
             let cx = HeadContext {
                 client: &self.client,
+                #[cfg(feature = "http1")]
                 proxy: listener.and_then(|l| l.proxy.as_ref()),
+                #[cfg(feature = "http1")]
                 declared_scheme: listener.map_or(Scheme::Http, |l| l.declared_scheme),
                 resolved: Some(self.ex.env.client),
+                #[cfg(feature = "http1")]
                 proxy_facts: self.proxy_facts.as_deref(),
                 tls: self.tls.as_deref(),
                 sni_check: listener.is_none_or(|l| l.sni_check),
@@ -1922,7 +1929,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     }
 
     /// The current envelope (tests).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "http1"))]
     pub(crate) fn envelope(&self) -> &Envelope {
         &self.ex.env
     }
