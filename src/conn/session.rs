@@ -343,9 +343,14 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
         #[cfg(debug_assertions)]
         if let Some(ours) = self.timeout_close.take() {
             if ours != reason {
-                eprintln!("serve-net: timeout closed as {reason:?}, serve-net's table says {ours:?}");
+                eprintln!(
+                    "serve-net: timeout closed as {reason:?}, serve-net's table says {ours:?}"
+                );
             }
-            assert_eq!(ours, reason, "serve-net's timeout table differs from net-io's");
+            assert_eq!(
+                ours, reason,
+                "serve-net's timeout table differs from net-io's"
+            );
         }
         if self.seat.take().is_some_and(|s| s.0.release()) {
             self.conn.shed_silent();
