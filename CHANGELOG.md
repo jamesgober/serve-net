@@ -13,6 +13,26 @@
 
 ---
 
+## [0.11.4] - 2026-12-07
+
+### Added
+
+- WebSocket over HTTP/2 (RFC 8441), with the `h2` and `ws` features. The
+  server's settings offer extended `CONNECT`; a request for `websocket`
+  reaches `head` as the `GET` it stands for, with `is_upgrade()` true, and
+  `HeadAction::Upgrade` answers `200` on its stream, which then carries the
+  WebSocket. The checks, the service calls, `WsSender`, the close
+  handshake, pings, and the drain's 1001 are the same as over HTTP/1.1, and
+  one connection carries many WebSockets and requests at once. A tunnel's
+  window opens only as the service takes its messages. Any other
+  `:protocol` is answered 501.
+
+### Changed
+
+- Requires h2-net 0.3.2. It fixes a client that gives window back for
+  every DATA frame on many streams being ended with `ENHANCE_YOUR_CALM`
+  when those streams finished.
+
 ## [0.11.3] - 2026-12-07
 
 ### Added

@@ -38,6 +38,9 @@ pub struct HttpHead<'a> {
     raw: RequestHead<'a>,
     client: ClientInfo,
     authority: Option<&'a str>,
+    /// An HTTP/2 extended `CONNECT` for `websocket` (RFC 8441), seen as
+    /// the `GET` it replaces.
+    h2_websocket: bool,
 }
 
 impl<'a> HttpHead<'a> {
@@ -127,9 +130,12 @@ impl<'a> HttpHead<'a> {
     }
 
     /// Whether the request offers an upgrade (never true for `h2c` alone).
+    /// Over HTTP/2, an extended `CONNECT` for `websocket` (RFC 8441) is
+    /// one: it arrives as the `GET` it replaces, without the HTTP/1.1
+    /// `Upgrade` fields.
     #[must_use]
     pub fn is_upgrade(&self) -> bool {
-        self.raw.is_upgrade()
+        self.raw.is_upgrade() || self.h2_websocket
     }
 }
 
@@ -314,6 +320,7 @@ impl DetachedRequest<HttpFamily> for OwnedRequest {
                 raw: self.head.view(),
                 client: self.client,
                 authority: self.authority.as_deref(),
+                h2_websocket: false,
             },
             body: &self.body,
             chunk: None,
@@ -913,6 +920,7 @@ impl Family for HttpFamily {
                     raw,
                     client: base,
                     authority: raw.host(),
+                    h2_websocket: false,
                 },
                 base,
             ));
@@ -935,6 +943,7 @@ impl Family for HttpFamily {
                             raw,
                             client,
                             authority,
+                            h2_websocket: false,
                         },
                         client,
                     ));
@@ -975,6 +984,7 @@ impl Family for HttpFamily {
                         raw,
                         client,
                         authority,
+                        h2_websocket: false,
                     },
                     client,
                 ))
@@ -994,6 +1004,7 @@ impl Family for HttpFamily {
                         raw,
                         client,
                         authority: tlv.or_else(|| raw.host()),
+                        h2_websocket: false,
                     },
                     client,
                 ))
@@ -1120,7 +1131,10 @@ impl Family for HttpFamily {
         raw: http_net::RequestHead<'a>,
         cx: &HeadContext<'a>,
     ) -> Option<Result<(HttpHead<'a>, ClientInfo), EngineError>> {
-        Some(self.head(raw, cx))
+        Some(self.head(raw, cx).map(|(mut head, client)| {
+            head.h2_websocket = cx.h2_websocket;
+            (head, client)
+        }))
     }
 
     #[cfg(feature = "h2")]

@@ -1296,6 +1296,8 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 proxy_facts: self.proxy_facts.as_deref(),
                 tls: self.tls.as_deref(),
                 sni_check: listener.is_none_or(|l| l.sni_check),
+                #[cfg(feature = "h2")]
+                h2_websocket: false,
             };
             match self.engine.head() {
                 None => None,
@@ -1427,6 +1429,8 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 proxy_facts: self.proxy_facts.as_deref(),
                 tls: self.tls.as_deref(),
                 sni_check: listener.is_none_or(|l| l.sni_check),
+                #[cfg(feature = "h2")]
+                h2_websocket: false,
             };
             let discard = self
                 .ex
