@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use crate::Finished;
 use crate::client::ClientInfo;
-use crate::config::{Limits, Profile, ProxySource};
+#[cfg(feature = "http1")]
+use crate::config::ProxySource;
+use crate::config::{Limits, Profile};
 use crate::envelope::Envelope;
 use crate::reply::Reply;
 use crate::service::{HeadAction, Outcome, UpgradeTarget, UpgradedConn, WorkClass};
@@ -255,7 +257,7 @@ impl OutBuf {
     }
 
     /// The bytes it can hold without growing (tests).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "http1"))]
     pub(crate) fn capacity(&self) -> usize {
         self.bytes.capacity()
     }
@@ -342,12 +344,15 @@ pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
 /// listener's ingress rules.
 pub struct HeadContext<'c> {
     pub(crate) client: &'c ClientInfo,
+    #[cfg(feature = "http1")]
     pub(crate) proxy: Option<&'c ProxySource>,
+    #[cfg(feature = "http1")]
     pub(crate) declared_scheme: crate::client::Scheme,
     /// The request's client as resolved at its head, when the view is built
     /// again for the service call: the walk is not repeated.
     pub(crate) resolved: Option<ClientInfo>,
     /// The facts of the connection's PROXY header, on a PROXY listener.
+    #[cfg(feature = "http1")]
     pub(crate) proxy_facts: Option<&'c net_io::ProxyFacts>,
     /// The TLS handshake's facts, on a connection serve-net decrypts.
     pub(crate) tls: Option<&'c net_io::TlsInfo>,
