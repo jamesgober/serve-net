@@ -190,7 +190,7 @@ net-io 0.8 and ws-net 0.10, both re-exported, so a minor version; the beta moves
 - [x] The 24 h soak (`compare soak`) on net-io 0.8 (D-108), since 0.8 changes the drain and the linger: on GitHub Actions as a chain of runs of 330 minutes (`.github/workflows/soak.yml`), one long job at a time, so it does not share a machine with other work. 0.11.0 is tagged and published once it is clean. `tests/restart.rs` and the soft-cap loopback test run in every gate.
 
 ## v0.11.x - Patches
-- [ ] 0.11.1: a full soft cap sheds the oldest connection that has not sent a full request head and is past `Limits::silent_grace` (1 s by default) instead of refusing the new one; counted in `Stats::shed` and `Stats::shed_silent`, ended as `EndReason::ShedSilent` (D-131). `tests/loopback.rs`, `tests/websocket.rs`. T-32's test kept connections that filled the default cap; it keeps a quarter now, and a seat comes back before the connection's end is reported (D-130).
+- [x] 0.11.1 (2026-12-07): a full soft cap sheds the oldest connection that has not sent a full request head and is past `Limits::silent_grace` (1 s by default) instead of refusing the new one; counted in `Stats::shed` and `Stats::shed_silent`, ended as `EndReason::ShedSilent` (D-131). `tests/loopback.rs`, `tests/websocket.rs`. T-32's test kept connections that filled the default cap; it keeps a quarter now, and a seat comes back before the connection's end is reported (D-130).
 
 ## v0.12.0 - Beta
 Exit: a production site served for two weeks without a serve-net defect; no API change needed by the first real wrapper that is not already made; no API change across two beta releases; every document complete.
