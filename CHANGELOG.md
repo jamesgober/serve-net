@@ -24,6 +24,12 @@
   `priority` field the service sets on its reply outranks the client's.
   Without signals, the order is stream order, as before.
 
+### Changed
+
+- A server that cannot start because the system is out of sockets or
+  socket buffers now says so in its error message, and what to change: a
+  smaller blocking pool, fewer servers at once, or the reactor.
+
 ## [0.11.2] - 2026-12-07
 
 ### Added
