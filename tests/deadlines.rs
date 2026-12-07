@@ -301,7 +301,9 @@ fn paused_reader(messages: usize) {
         };
         assert!(got.starts_with(b"HTTP/1.1 101"));
         let mut conn = Connection::client_with_seed([7; 32]);
-        let _ = conn.feed(&got[end..]);
+        // Bytes read that ws-net has not taken yet: its input buffer holds
+        // 64 KiB, so a read can bring more than one `feed` takes.
+        let mut pending = got[end..].to_vec();
         // Bytes read after the 101, frame headers and partial frames included.
         let mut raw = got.len() - end;
         // When the server ends the socket early: how far the client got, and
@@ -327,6 +329,11 @@ fn paused_reader(messages: usize) {
                     assert_eq!(t, "still here");
                     echoed = true;
                 }
+                Ok(Event::NeedInput) if !pending.is_empty() => {
+                    let n = conn.feed(&pending);
+                    assert!(n > 0, "ws-net took none of {} bytes", pending.len());
+                    pending.drain(..n);
+                }
                 Ok(Event::NeedInput) => {
                     // Pongs and the client's own messages.
                     let out = conn.output().to_vec();
@@ -340,7 +347,7 @@ fn paused_reader(messages: usize) {
                     match s.read(&mut buf) {
                         Ok(n @ 1..) => {
                             raw += n;
-                            let _ = conn.feed(&buf[..n]);
+                            pending.extend_from_slice(&buf[..n]);
                         }
                         other => panic!("{}", why(received, raw, format!("cut ({other:?})"))),
                     }
