@@ -26,8 +26,9 @@ pub enum BodyPolicy {
     /// Call the service once per piece of the body as it arrives, with reads
     /// paused during each call. The service returns [`Outcome::More`] until
     /// the last piece; answering earlier drops the rest of the body and
-    /// closes the connection. The engine's body limit, the request deadline,
-    /// and the minimum rate still apply.
+    /// closes the connection (over HTTP/2, resets the stream with `NO_ERROR`
+    /// once the reply is out; the connection goes on). The engine's body
+    /// limit, the request deadline, and the minimum rate still apply.
     Stream,
 }
 
