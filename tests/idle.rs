@@ -267,20 +267,29 @@ fn test_t33_large_replies_on_many_connections_stay_bounded() {
         std::thread::sleep(Duration::from_secs(2));
         LIVE.load(Ordering::Relaxed)
     };
-    for _ in 0..2 {
-        round();
+    // The pools hold a varying number of 64 KiB buffers from one settled
+    // reading to the next: with no leak, readings fell anywhere between
+    // 3.2 MB and 5.7 MB across 12 local runs, a spread wider than the 1 MiB
+    // allowance. A single warm reading at the bottom of that range against
+    // later ones at the top failed the test once in CI and once in those 12
+    // runs. So the warm side is the highest of three settled sets, where that
+    // noise tops out, and the later side the lowest of three, each after
+    // twice the rounds: a leak raises every reading with the rounds, so even
+    // its lowest climbs past the bound (about 1.2 KB a reply over the 6,144
+    // replies between the sides), and on a loaded host a late idle trim gets
+    // up to 5 s more.
+    let mut warm_sets = Vec::new();
+    for _ in 0..3 {
+        for _ in 0..2 {
+            round();
+        }
+        warm_sets.push(settle());
     }
-    let warm = settle();
-    // The pools hold a varying number of 64 KiB buffers from one reading to
-    // the next: locally the settled heap moved between 1.8 MB under and 0.1 MB
-    // over the warm reading across sets of rounds, and CI saw single readings
-    // up to 2.9 MB over (on a loaded host the idle trim also runs late). A
-    // leak raises every reading, so take the lowest of three sets, each
-    // settled, with up to 15 s for a late trim.
+    let warm = warm_sets.iter().copied().max().unwrap_or(0);
     let bound = warm + 1024 * 1024;
     let mut readings = Vec::new();
     for _ in 0..3 {
-        for _ in 0..2 {
+        for _ in 0..4 {
             round();
         }
         let mut v = settle();
@@ -294,12 +303,12 @@ fn test_t33_large_replies_on_many_connections_stay_bounded() {
     let after = readings.iter().copied().min().unwrap_or(warm);
     let grew = after.saturating_sub(warm);
     eprintln!(
-        "64 connections, 256 KiB replies: live heap {warm} -> {readings:?} bytes (lowest +{grew})"
+        "64 connections, 256 KiB replies: live heap {warm_sets:?} -> {readings:?} bytes (lowest over highest warm +{grew})"
     );
-    // Pools may take a buffer or two more; growth with the rounds is a leak.
+    // Growth with the rounds is a leak.
     assert!(
-        grew < 1024 * 1024,
-        "{grew} bytes more at the lowest of three sets of rounds: {readings:?} from {warm}"
+        after < bound,
+        "{grew} bytes more at the lowest of three later sets than the highest warm one: {readings:?} from {warm_sets:?}"
     );
     drop(conns);
     let _ = server.drain(Duration::from_secs(2));
