@@ -62,6 +62,14 @@ mod imp {
         streamed: bool,
         /// The part being sent is the reply's last.
         last: bool,
+        /// A streamed body (`BodyPolicy::Stream`) still goes to the service:
+        /// its last piece has not been handed over, and no early answer
+        /// dropped the rest.
+        body_open: bool,
+        /// Body bytes taken from the peer but not yet handed to the service.
+        /// Their window stays shut until then: the backpressure that holds a
+        /// fast sender to the service's pace.
+        held: usize,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -217,15 +225,22 @@ mod imp {
                         data,
                         end_stream,
                     }) => {
-                        release = Some((stream, data.len()));
                         let id = stream.value();
+                        let mut free = data.len();
                         if let Some(st) = link.streams.get_mut(&id) {
-                            let over = take_body(st, data);
+                            let over = take_body(st, data, self.wipe);
+                            if !over && st.body_open {
+                                // Held for the service: released once it
+                                // has the piece.
+                                st.held = st.held.saturating_add(data.len());
+                                free = 0;
+                            }
                             if end_stream {
                                 st.peer_ended = true;
                             }
                             complete = Some((id, over, end_stream));
                         }
+                        release = Some((stream, free));
                     }
                     Some(Event::Trailers { stream, .. }) => {
                         let id = stream.value();
@@ -241,26 +256,25 @@ mod imp {
                 }
                 if let Some((stream, n)) = release {
                     // The bytes were copied (or dropped): the window opens again.
-                    link.conn.release(stream, n);
+                    if n > 0 {
+                        link.conn.release(stream, n);
+                    }
                 }
                 if let Some((id, over, ended)) = complete {
+                    let Some(st) = link.streams.get(&id) else {
+                        continue;
+                    };
+                    // A streamed body's bytes wait for the pass after the
+                    // input (`h2_resume_sending`): what one read brought is
+                    // one piece, however many frames carried it.
                     if over {
-                        self.h2_refuse(
-                            io,
-                            link,
-                            id,
-                            RefusalKind::TooLarge,
-                            413,
-                            None,
-                            RequestEnd::Refused(RefusalKind::TooLarge),
-                        );
-                    } else if ended
-                        && link
-                            .streams
-                            .get(&id)
-                            .is_some_and(|s| s.phase == Phase2::Reading)
+                        self.h2_too_large(io, link, id);
+                    } else if !st.body_open
+                        && ended
+                        && st.phase == Phase2::Reading
+                        && st.policy != BodyPolicy::Stream
                     {
-                        self.h2_dispatch(io, link, id);
+                        self.h2_dispatch(io, link, id, None);
                     }
                 }
             }
@@ -380,33 +394,23 @@ mod imp {
                 peer_ended: end_stream,
                 streamed: false,
                 last: false,
+                body_open: false,
+                held: 0,
             };
             let _ = link.streams.insert(id, st);
             match admission {
-                Admission::Proceed(BodyPolicy::Stream) => {
-                    // A streamed body over HTTP/2 comes in a later step.
-                    if let Some(st) = link.streams.get(&id) {
-                        self.shared.observer.service_error(
-                            &st.ex.env,
-                            "a streamed request body over HTTP/2 is not supported yet",
-                        );
-                    }
-                    self.h2_refuse(
-                        io,
-                        link,
-                        id,
-                        RefusalKind::Internal,
-                        501,
-                        None,
-                        RequestEnd::Refused(RefusalKind::Internal),
-                    );
-                }
                 Admission::Proceed(policy) => {
+                    let stream_body = policy == BodyPolicy::Stream;
                     if let Some(st) = link.streams.get_mut(&id) {
                         st.policy = policy;
+                        st.body_open = stream_body;
+                        st.ex.body.clear();
                     }
-                    if end_stream {
-                        self.h2_dispatch(io, link, id);
+                    // A streamed body goes to the service from
+                    // `h2_resume_sending`; a bodiless one still gets its one
+                    // (empty) last piece there, as over HTTP/1.1.
+                    if !stream_body && end_stream {
+                        self.h2_dispatch(io, link, id, None);
                     }
                 }
                 Admission::Upgrade(_) => {
@@ -433,8 +437,15 @@ mod imp {
             }
         }
 
-        /// The request is complete: the checkpoint, the service, the reply.
-        fn h2_dispatch<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>, id: u32) {
+        /// The request is complete, or (`chunk`, `Some(last)`) a piece of a
+        /// streamed body is in: the checkpoint, the service, the reply.
+        fn h2_dispatch<I: Io>(
+            &mut self,
+            io: &mut I,
+            link: &mut H2Link<F>,
+            id: u32,
+            chunk: Option<bool>,
+        ) {
             let _ = self.checkpoint();
             let shared = &*self.shared;
             let Some(st) = link.streams.get_mut(&id) else {
@@ -462,7 +473,8 @@ mod imp {
                     return;
                 }
             }
-            let called = self.h2_call(io, link, id, false);
+            let called = self.h2_call(io, link, id, false, chunk);
+            let mid_body = chunk == Some(false);
             let shared = &*self.shared;
             let Some(st) = link.streams.get_mut(&id) else {
                 return;
@@ -521,6 +533,12 @@ mod imp {
                     .service_error(&st.ex.env, "lane set after head");
             }
             if st.ex.reply.deferred {
+                if mid_body {
+                    drop_rest(link, id, self.wipe);
+                }
+                let Some(st) = link.streams.get_mut(&id) else {
+                    return;
+                };
                 if called.outcome != Outcome::Deferred {
                     shared.observer.service_error(
                         &st.ex.env,
@@ -562,6 +580,18 @@ mod imp {
                 }
                 return;
             }
+            if called.outcome == Outcome::More
+                && mid_body
+                && !shared.family.reply_stream(&st.ex.reply.parts)
+            {
+                // The service waits for the body's next piece.
+                return;
+            }
+            if mid_body && called.outcome != Outcome::More {
+                // Answered before the body ended: the rest is not read, and
+                // the stream is reset with NO_ERROR once the reply is out.
+                drop_rest(link, id, self.wipe);
+            }
             match called.outcome {
                 Outcome::Deferred => {
                     if let Some(st) = link.streams.get(&id) {
@@ -584,7 +614,8 @@ mod imp {
         }
 
         /// Runs the service for a stream: its first call, or (`streaming`)
-        /// the call for a streamed reply's next part, which stays on the
+        /// the call for a streamed reply's next part, or (`chunk`) the call
+        /// for a streamed body's piece. Calls after the first stay on the
         /// worker. `None` when the family has no HTTP/2 view of the head.
         fn h2_call<I: Io>(
             &mut self,
@@ -592,13 +623,15 @@ mod imp {
             link: &mut H2Link<F>,
             id: u32,
             streaming: bool,
+            chunk: Option<bool>,
         ) -> Option<exchange::Called> {
             let shared = &*self.shared;
             let st = link.streams.get_mut(&id)?;
             let (connection, wipe) = (self.connection, self.wipe);
             st.ex
                 .ready_reply(shared, || io.waker(), connection, wipe, streaming);
-            let job = if streaming {
+            // Streaming stays on the worker: its calls share the stream's state.
+            let job = if streaming || chunk.is_some() {
                 st.ex.reply.job.take()
             } else {
                 None
@@ -621,7 +654,10 @@ mod imp {
             let called = match shared.family.h2_head(st.head.view(), &cx) {
                 Some(Ok((fhead, _))) => {
                     let body: &[u8] = if discard { &[] } else { &st.ex.body };
-                    let request = shared.family.request(fhead, body);
+                    let request = match chunk {
+                        Some(last) => shared.family.request_chunk(fhead, body, last),
+                        None => shared.family.request(fhead, body),
+                    };
                     Some(exchange::call(
                         shared,
                         &request,
@@ -637,12 +673,114 @@ mod imp {
             called
         }
 
+        /// Hands a streamed body's waiting bytes to the service, then its
+        /// (empty) last piece once the peer ended the stream: the same
+        /// sequence of calls as over HTTP/1.1. Runs only while no reply part
+        /// is on its way; the bytes' window opens once the service has them.
+        fn h2_feed<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>, id: u32) {
+            loop {
+                let Some(st) = link.streams.get_mut(&id) else {
+                    return;
+                };
+                if !piece_ready(st) || !matches!(st.phase, Phase2::Reading | Phase2::Next) {
+                    return;
+                }
+                let last = st.ex.body.is_empty();
+                if last {
+                    st.body_open = false;
+                }
+                let held = core::mem::take(&mut st.held);
+                if st.phase == Phase2::Next {
+                    self.h2_next_part(io, link, id, Some(last));
+                } else {
+                    self.h2_dispatch(io, link, id, Some(last));
+                }
+                if let Some(st) = link.streams.get_mut(&id) {
+                    if self.wipe {
+                        crate::engine::wipe_bytes(&mut st.ex.body);
+                    }
+                    st.ex.body.clear();
+                }
+                if held > 0 {
+                    link.conn.release(StreamId::masked(id), held);
+                }
+                if last {
+                    return;
+                }
+            }
+        }
+
+        /// A body went over its limit: the 413 while no reply has started,
+        /// a reset once one has.
+        fn h2_too_large<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>, id: u32) {
+            let head_out = link
+                .streams
+                .get(&id)
+                .is_some_and(|s| matches!(s.phase, Phase2::Sending { .. } | Phase2::Next));
+            self.h2_cancel_deferred(link, id);
+            if head_out {
+                let draining = self.draining_now(io);
+                self.count(
+                    io,
+                    Count::Refused {
+                        kind: RefusalKind::TooLarge,
+                        draining,
+                    },
+                );
+                self.h2_abort_stream(
+                    link,
+                    id,
+                    ErrorCode::CANCEL,
+                    RequestEnd::Refused(RefusalKind::TooLarge),
+                );
+            } else {
+                self.h2_refuse(
+                    io,
+                    link,
+                    id,
+                    RefusalKind::TooLarge,
+                    413,
+                    None,
+                    RequestEnd::Refused(RefusalKind::TooLarge),
+                );
+            }
+        }
+
         /// Asks the service for a streamed reply's next part, once the last
         /// part was all taken: the windows are the backpressure, so a client
         /// that reads slowly holds the service back and not memory.
-        fn h2_next_part<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>, id: u32) {
+        /// With `chunk`, the call carries a streamed body's piece, and the
+        /// dispatch checkpoint runs first, as for every piece.
+        fn h2_next_part<I: Io>(
+            &mut self,
+            io: &mut I,
+            link: &mut H2Link<F>,
+            id: u32,
+            chunk: Option<bool>,
+        ) {
             let _ = self.checkpoint();
-            let called = self.h2_call(io, link, id, true);
+            if chunk.is_some() {
+                let Some(st) = link.streams.get(&id) else {
+                    return;
+                };
+                match self
+                    .shared
+                    .checkpoint
+                    .check(&st.ex.env, CheckpointAt::BeforeDispatch)
+                {
+                    Verdict::Pass => {}
+                    Verdict::Deny { .. } => {
+                        // The head is out: no refusal can follow it.
+                        self.h2_abort_stream(link, id, ErrorCode::CANCEL, RequestEnd::Denied);
+                        return;
+                    }
+                    Verdict::Kill => {
+                        self.h2_kill(link);
+                        return;
+                    }
+                }
+            }
+            let called = self.h2_call(io, link, id, true, chunk);
             let Some(st) = link.streams.get_mut(&id) else {
                 return;
             };
@@ -666,6 +804,9 @@ mod imp {
                 return;
             }
             let outcome = called.map_or(Outcome::Close, |c| c.outcome);
+            if chunk == Some(false) && outcome != Outcome::More {
+                drop_rest(link, id, self.wipe);
+            }
             self.h2_part(io, link, id, outcome);
         }
 
@@ -938,25 +1079,36 @@ mod imp {
             }
         }
 
-        /// Continues every reply waiting for window or output room, and asks
-        /// for one more part of every streamed reply whose last part was all
-        /// taken: one call per stream per pass, so no stream starves the rest.
+        /// Continues every reply waiting for window or output room, asks for
+        /// one more part of every streamed reply whose last part was all
+        /// taken, and hands every streamed body's waiting bytes to the
+        /// service: one call per stream per pass, so no stream starves the
+        /// rest. While a streamed body is open its pieces drive the calls;
+        /// after it, the client taking each part does.
         fn h2_resume_sending<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>) {
+            #[derive(Clone, Copy)]
+            enum Due {
+                Send,
+                Part,
+                Piece,
+            }
             let now = io.now();
-            let waiting: Vec<(u32, bool)> = link
+            let waiting: Vec<(u32, Due)> = link
                 .streams
                 .iter()
                 .filter_map(|(id, s)| match s.phase {
-                    Phase2::Sending { .. } => Some((*id, false)),
-                    Phase2::Next => Some((*id, true)),
-                    _ => None,
+                    Phase2::Sending { .. } => Some((*id, Due::Send)),
+                    Phase2::Next if s.body_open => piece_ready(s).then_some((*id, Due::Piece)),
+                    Phase2::Next => Some((*id, Due::Part)),
+                    Phase2::Reading => piece_ready(s).then_some((*id, Due::Piece)),
+                    Phase2::Parked { .. } => None,
                 })
                 .collect();
-            for (id, next) in waiting {
-                if next {
-                    self.h2_next_part(io, link, id);
-                } else {
-                    self.h2_send_body(link, id, now);
+            for (id, due) in waiting {
+                match due {
+                    Due::Send => self.h2_send_body(link, id, now),
+                    Due::Part => self.h2_next_part(io, link, id, None),
+                    Due::Piece => self.h2_feed(io, link, id),
                 }
             }
         }
@@ -1005,6 +1157,11 @@ mod imp {
             let Some(mut st) = link.streams.remove(&id) else {
                 return;
             };
+            if matches!(end, RequestEnd::Replied) && !st.peer_ended {
+                // Answered before the body ended: ask the client to stop
+                // sending it (RFC 9113 section 8.1).
+                link.conn.reset(StreamId::masked(id), ErrorCode::NO_ERROR);
+            }
             if st.ex.parked {
                 st.ex.parked = false;
                 self.shared.counters.unpark(st.ex.env.worker.get());
@@ -1127,6 +1284,8 @@ mod imp {
                 let at = match st.phase {
                     Phase2::Reading => {
                         reading = true;
+                        // A streamed body's piece waits for the next pass.
+                        owed |= piece_ready(st);
                         Some(st.ex.env.deadline)
                     }
                     Phase2::Parked { until } => {
@@ -1134,6 +1293,11 @@ mod imp {
                         Some(until)
                     }
                     Phase2::Sending { stall, .. } => Some(stall),
+                    // A streamed reply waiting on the body's next piece.
+                    Phase2::Next if st.body_open && !piece_ready(st) => {
+                        reading = true;
+                        Some(st.ex.env.deadline)
+                    }
                     Phase2::Next => {
                         owed = true;
                         None
@@ -1280,6 +1444,7 @@ mod imp {
                     Phase2::Reading if s.ex.env.deadline <= now => Some((*id, s.phase)),
                     Phase2::Parked { until } if until <= now => Some((*id, s.phase)),
                     Phase2::Sending { stall, .. } if stall <= now => Some((*id, s.phase)),
+                    Phase2::Next if s.body_open && s.ex.env.deadline <= now => Some((*id, s.phase)),
                     _ => None,
                 })
                 .collect();
@@ -1295,8 +1460,9 @@ mod imp {
                         RequestEnd::TimedOut,
                     ),
                     // The client kept the stream's window shut for
-                    // `write_stall`: the reply cannot finish.
-                    Phase2::Sending { .. } => {
+                    // `write_stall`, or a streamed body stopped arriving
+                    // after the reply's head left: the reply cannot finish.
+                    Phase2::Sending { .. } | Phase2::Next => {
                         self.h2_abort_stream(link, id, ErrorCode::CANCEL, RequestEnd::TimedOut)
                     }
                     _ => {
@@ -1364,8 +1530,10 @@ mod imp {
     }
 
     /// Takes a piece of a request body under the stream's policy; returns
-    /// whether it went over the policy's limit.
-    fn take_body<F: Family>(st: &mut H2Stream<F>, data: &[u8]) -> bool {
+    /// whether it went over the policy's limit. A streamed body's bytes wait
+    /// in the exchange's body until the service takes them; once the body
+    /// was dropped they are only counted.
+    fn take_body<F: Family>(st: &mut H2Stream<F>, data: &[u8], wipe: bool) -> bool {
         let n = data.len() as u64;
         let Some(r) = st.ex.request.as_mut() else {
             return false;
@@ -1376,11 +1544,42 @@ mod imp {
                 if st.ex.body.len() as u64 + n > max {
                     return true;
                 }
-                st.ex.body.extend_from_slice(data);
+                crate::engine::extend_wiping(&mut st.ex.body, data, wipe);
                 false
             }
             BodyPolicy::Discard { max } => r.bytes_in.saturating_sub(r.head_bytes) > max,
-            BodyPolicy::Stream => false,
+            BodyPolicy::Stream => {
+                if r.bytes_in > r.bytes_in_limit {
+                    return true;
+                }
+                if st.body_open {
+                    crate::engine::extend_wiping(&mut st.ex.body, data, wipe);
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether a streamed body has a piece for the service: bytes, or the
+    /// end.
+    fn piece_ready<F: Family>(st: &H2Stream<F>) -> bool {
+        st.body_open && (!st.ex.body.is_empty() || st.peer_ended)
+    }
+
+    /// The service answered before a streamed body ended: what is held goes
+    /// back to the peer's windows, and the rest is counted and dropped.
+    fn drop_rest<F: Family>(link: &mut H2Link<F>, id: u32, wipe: bool) {
+        let Some(st) = link.streams.get_mut(&id) else {
+            return;
+        };
+        st.body_open = false;
+        if wipe {
+            crate::engine::wipe_bytes(&mut st.ex.body);
+        }
+        st.ex.body.clear();
+        let held = core::mem::take(&mut st.held);
+        if held > 0 {
+            link.conn.release(StreamId::masked(id), held);
         }
     }
 }

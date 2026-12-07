@@ -13,6 +13,24 @@
 
 ---
 
+## [0.11.2] - 2026-12-07
+
+### Added
+
+- A streamed request body (`BodyPolicy::Stream`) over HTTP/2. It was
+  refused with a 501; now the service gets the same calls as over
+  HTTP/1.1: one per piece of the body, then one empty last piece. The
+  client's window opens again only once the service has a piece, so a
+  client that sends faster than the service takes is slowed down rather
+  than buffered. An answer before the body ended resets the stream with
+  `NO_ERROR` once the reply is out, and the connection goes on.
+
+### Fixed
+
+- An HTTP/2 request body read into a buffer, with `wipe` on, could leave
+  an old copy in memory when the buffer grew. It is wiped now, as over
+  HTTP/1.1.
+
 ## [0.11.1] - 2026-12-07
 
 ### Added

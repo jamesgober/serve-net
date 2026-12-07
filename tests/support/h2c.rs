@@ -97,6 +97,25 @@ impl H2c {
 
     /// A request without a body.
     pub fn request(&mut self, stream: u32, method: &str, path: &str) {
+        self.head(stream, method, path, true);
+    }
+
+    /// A request whose body follows in [`data`](Self::data).
+    pub fn open(&mut self, stream: u32, method: &str, path: &str) {
+        self.head(stream, method, path, false);
+    }
+
+    /// A piece of a request body; `end` ends the stream.
+    pub fn data(&mut self, stream: u32, bytes: &[u8], end: bool) {
+        self.frame(&Frame::Data {
+            stream: StreamId::new(stream).unwrap(),
+            end_stream: end,
+            data: bytes,
+            padding: None,
+        });
+    }
+
+    fn head(&mut self, stream: u32, method: &str, path: &str, end_stream: bool) {
         let fields = [
             HeaderField::new(b":method", method.as_bytes()),
             HeaderField::new(b":scheme", b"http"),
@@ -109,7 +128,7 @@ impl H2c {
         self.enc.encode(fields, &mut block);
         self.frame(&Frame::Headers {
             stream: StreamId::new(stream).unwrap(),
-            end_stream: true,
+            end_stream,
             end_headers: true,
             priority: None,
             fragment: &block,
