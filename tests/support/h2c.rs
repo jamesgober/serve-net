@@ -53,6 +53,8 @@ pub struct H2c {
     owed_conn: u32,
     pub goaway: Option<ErrorCode>,
     pub closed: bool,
+    /// The server's settings, in the order sent.
+    pub settings: Vec<(SettingId, u32)>,
 }
 
 impl H2c {
@@ -76,6 +78,7 @@ impl H2c {
             owed_conn: 0,
             goaway: None,
             closed: false,
+            settings: Vec::new(),
         };
         let mut hello = frame::PREFACE.to_vec();
         frame::settings_frame(settings, 16_384, &mut hello).unwrap();
@@ -124,6 +127,45 @@ impl H2c {
             stream: StreamId::new(stream).unwrap(),
             end_stream: end,
             data: bytes,
+            padding: None,
+        });
+    }
+
+    /// An extended `CONNECT` (RFC 8441) for `protocol` at `path`, with
+    /// `extra` fields; the stream stays open for the tunnel.
+    pub fn extended_connect(
+        &mut self,
+        stream: u32,
+        protocol: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+    ) {
+        let mut fields = vec![
+            (":method", "CONNECT"),
+            (":protocol", protocol),
+            (":scheme", "http"),
+            (":authority", "example.test"),
+            (":path", path),
+            ("x-forwarded-for", "203.0.113.9"),
+        ];
+        fields.extend_from_slice(extra);
+        self.fields(stream, &fields, false);
+    }
+
+    /// A header block of exactly `fields`.
+    pub fn fields(&mut self, stream: u32, fields: &[(&str, &str)], end_stream: bool) {
+        let list: Vec<HeaderField<'_>> = fields
+            .iter()
+            .map(|(n, v)| HeaderField::new(n.as_bytes(), v.as_bytes()))
+            .collect();
+        let mut block = Vec::new();
+        self.enc.encode(list, &mut block);
+        self.frame(&Frame::Headers {
+            stream: StreamId::new(stream).unwrap(),
+            end_stream,
+            end_headers: true,
+            priority: None,
+            fragment: &block,
             padding: None,
         });
     }
@@ -224,6 +266,7 @@ impl H2c {
         while let Ok(Decoded::Frame { frame, len }) = frame::decode(&buf[at..], 1 << 24) {
             match frame {
                 Frame::Settings(s) if !s.is_ack() => {
+                    self.settings.extend(s.iter());
                     frame::encode(
                         &Frame::Settings(frame::Settings::ack()),
                         16_384,

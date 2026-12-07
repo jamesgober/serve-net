@@ -37,6 +37,11 @@ mod imp {
     use crate::service::{BodyPolicy, Outcome, RequestEnd};
     use crate::stats::Count;
 
+    /// WebSocket over HTTP/2 (RFC 8441).
+    #[cfg(feature = "ws")]
+    #[path = "../../h2_ws.rs"]
+    mod ws;
+
     /// Exchanges kept for reuse after their stream ends.
     const SPARE: usize = 16;
 
@@ -53,6 +58,9 @@ mod imp {
         /// pass starts after it, so incremental replies of one urgency take
         /// turns (RFC 9218 section 10).
         turn: u32,
+        /// The connection is in the drain registry: a tunnel opened on it.
+        #[cfg(feature = "ws")]
+        ws_registered: bool,
     }
 
     struct H2Stream<F: Family> {
@@ -77,6 +85,12 @@ mod imp {
         /// The reply's own `priority` field, which the service set: it
         /// outranks the client's signal (RFC 9218 section 8).
         prio: Option<PriorityParams>,
+        /// An extended `CONNECT` for `websocket` (RFC 8441): the request
+        /// may be upgraded on its stream.
+        websocket: bool,
+        /// The WebSocket the stream carries once it was upgraded.
+        #[cfg(feature = "ws")]
+        ws: Option<Box<crate::ws::WsLink>>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,6 +105,9 @@ mod imp {
         Sending { sent: usize, stall: Instant },
         /// A streamed reply's part was all taken: the service owes the next.
         Next,
+        /// The stream carries a WebSocket (RFC 8441) until its close.
+        #[cfg(feature = "ws")]
+        Tunnel,
     }
 
     /// Why a sized stream's next part may not leave: more than the declared
@@ -169,7 +186,10 @@ mod imp {
             let config = Config::new()
                 .max_header_list_size(header_list)
                 .stream_window(u32::try_from(limits.max_body.min(256 * 1024)).unwrap_or(256 * 1024))
-                .max_output(limits.max_pending_output);
+                .max_output(limits.max_pending_output)
+                // Extended CONNECT is offered only where an upgrade can
+                // follow it.
+                .connect_protocol(cfg!(feature = "ws"));
             self.h2 = Some(Box::new(H2Link {
                 conn: ServerConn::new(config),
                 streams: BTreeMap::new(),
@@ -178,6 +198,8 @@ mod imp {
                 shutting_down: false,
                 closing: false,
                 turn: 0,
+                #[cfg(feature = "ws")]
+                ws_registered: false,
             }));
             self.state = State::Http2;
             io.set_phase(Phase::Idle);
@@ -235,6 +257,16 @@ mod imp {
                     }) => {
                         let id = stream.value();
                         let mut free = data.len();
+                        #[cfg(feature = "ws")]
+                        if let Some(st) = link
+                            .streams
+                            .get_mut(&id)
+                            .filter(|s| s.phase == Phase2::Tunnel)
+                        {
+                            // Held until ws-net takes it.
+                            Self::h2_ws_data(st, data, end_stream, self.wipe);
+                            continue;
+                        }
                         if let Some(st) = link.streams.get_mut(&id) {
                             let over = take_body(st, data, self.wipe);
                             if !over && st.body_open {
@@ -310,6 +342,29 @@ mod imp {
                 link.conn.reset(stream, ErrorCode::REFUSED_STREAM);
                 return;
             }
+            // An extended CONNECT (RFC 8441): `websocket` may be upgraded;
+            // any other protocol is not served here.
+            let websocket = match link.conn.protocol(stream) {
+                None => false,
+                Some(p) if p == b"websocket" => true,
+                Some(_) => {
+                    let _ = link
+                        .conn
+                        .send_headers(stream, 501, &[("content-length", b"0")], true);
+                    if !end_stream {
+                        link.conn.reset(stream, ErrorCode::NO_ERROR);
+                    }
+                    let draining = self.draining_now(io);
+                    self.count(
+                        io,
+                        Count::Refused {
+                            kind: RefusalKind::Malformed,
+                            draining,
+                        },
+                    );
+                    return;
+                }
+            };
             self.refresh_tables();
             let limits = self.limits();
             let shared = &*self.shared;
@@ -335,6 +390,7 @@ mod imp {
                     proxy_facts: self.proxy_facts.as_deref(),
                     tls: self.tls.as_deref(),
                     sni_check: listener.is_none_or(|l| l.sni_check),
+                    h2_websocket: websocket,
                 };
                 let view = head.view();
                 let head_len = view.raw().bytes().len() as u64;
@@ -405,10 +461,21 @@ mod imp {
                 body_open: false,
                 held: 0,
                 prio: None,
+                websocket,
+                #[cfg(feature = "ws")]
+                ws: None,
             };
             let _ = link.streams.insert(id, st);
             match admission {
                 Admission::Proceed(policy) => {
+                    // An extended CONNECT the service does not upgrade has no
+                    // body to wait for: what follows on its stream would be
+                    // the tunnel's (RFC 8441 section 5). It is answered now.
+                    let policy = if websocket {
+                        BodyPolicy::Buffer { max: 0 }
+                    } else {
+                        policy
+                    };
                     let stream_body = policy == BodyPolicy::Stream;
                     if let Some(st) = link.streams.get_mut(&id) {
                         st.policy = policy;
@@ -418,23 +485,14 @@ mod imp {
                     // A streamed body goes to the service from
                     // `h2_resume_sending`; a bodiless one still gets its one
                     // (empty) last piece there, as over HTTP/1.1.
-                    if !stream_body && end_stream {
+                    if !stream_body && (end_stream || websocket) {
                         self.h2_dispatch(io, link, id, None);
                     }
                 }
-                Admission::Upgrade(_) => {
-                    // Upgrades do not exist in HTTP/2 (WebSocket over HTTP/2,
-                    // RFC 8441, is later).
-                    self.h2_refuse(
-                        io,
-                        link,
-                        id,
-                        RefusalKind::Internal,
-                        501,
-                        None,
-                        RequestEnd::Refused(RefusalKind::Internal),
-                    );
-                }
+                #[cfg(feature = "ws")]
+                Admission::Upgrade(target) => self.h2_ws_switch(io, link, id, target),
+                #[cfg(not(feature = "ws"))]
+                Admission::Upgrade(target) => match target {},
                 Admission::Refuse {
                     kind,
                     status,
@@ -658,6 +716,7 @@ mod imp {
                 proxy_facts: self.proxy_facts.as_deref(),
                 tls: self.tls.as_deref(),
                 sni_check: listener.is_none_or(|l| l.sni_check),
+                h2_websocket: st.websocket,
             };
             let discard = matches!(st.policy, BodyPolicy::Discard { .. });
             let called = match shared.family.h2_head(st.head.view(), &cx) {
@@ -1107,6 +1166,8 @@ mod imp {
                 Send,
                 Part,
                 Piece,
+                #[cfg(feature = "ws")]
+                Tunnel,
             }
             let now = io.now();
             let turn = link.turn;
@@ -1120,6 +1181,8 @@ mod imp {
                         Phase2::Next => Due::Part,
                         Phase2::Reading => piece_ready(s).then_some(Due::Piece)?,
                         Phase2::Parked { .. } => return None,
+                        #[cfg(feature = "ws")]
+                        Phase2::Tunnel => Due::Tunnel,
                     };
                     let p = s
                         .prio
@@ -1137,6 +1200,8 @@ mod imp {
                 match due {
                     Due::Send => self.h2_send_body(link, id, now),
                     Due::Part => self.h2_next_part(io, link, id, None),
+                    #[cfg(feature = "ws")]
+                    Due::Tunnel => self.h2_ws_drive(io, link, id),
                     Due::Piece => {
                         self.h2_feed(io, link, id);
                         // A whole reply the piece brought goes out in its
@@ -1218,6 +1283,8 @@ mod imp {
                     self.shared.family.clear_parts(&mut parts, self.wipe);
                 }
             }
+            #[cfg(feature = "ws")]
+            self.h2_ws_closed(&mut st);
             let live = matches!(
                 self.checkpoint(),
                 ControlState::Draining | ControlState::Stopping
@@ -1294,6 +1361,8 @@ mod imp {
                     link.conn.shutdown();
                     link.shutting_down = true;
                     self.end.get_or_insert(EndReason::Drained);
+                    #[cfg(feature = "ws")]
+                    Self::h2_ws_drain(link, Instant::now());
                 }
                 _ => {}
             }
@@ -1326,6 +1395,12 @@ mod imp {
             let mut reading = false;
             let mut parked = false;
             let mut owed = false;
+            // A tunnel's pings bound its silence, as over HTTP/1.1: the idle
+            // wait outlasts a ping and its answer.
+            #[cfg(feature = "ws")]
+            let mut tunnel_idle: Option<Duration> = None;
+            #[cfg(not(feature = "ws"))]
+            let tunnel_idle: Option<Duration> = None;
             for st in link.streams.values() {
                 let at = match st.phase {
                     Phase2::Reading => {
@@ -1348,6 +1423,12 @@ mod imp {
                         owed = true;
                         None
                     }
+                    #[cfg(feature = "ws")]
+                    Phase2::Tunnel => st.ws.as_ref().map(|w| {
+                        let idle = w.interval * 2 + super::super::upgraded::CLOSE_WAIT;
+                        tunnel_idle = Some(tunnel_idle.map_or(idle, |t| t.max(idle)));
+                        w.timer
+                    }),
                 };
                 if let Some(at) = at {
                     deadline = Some(deadline.map_or(at, |d| d.min(at)));
@@ -1361,9 +1442,10 @@ mod imp {
             // A reply the service is still making must not look like an idle
             // client: the idle wait outlasts the reply deadline.
             io.set_idle_timeout(if parked {
-                Some(self.limits().reply_timeout + Duration::from_secs(1))
+                let reply = self.limits().reply_timeout + Duration::from_secs(1);
+                Some(tunnel_idle.map_or(reply, |t| t.max(reply)))
             } else {
-                None
+                tunnel_idle
             });
             io.set_exchange_deadline(deadline);
             // A part the service owes is made once the output is with the
@@ -1406,6 +1488,8 @@ mod imp {
                 if !(link.shutting_down || link.closing) {
                     return Step::Close;
                 }
+                // A tunnel's 1001 goes out now.
+                this.h2_resume_sending(io, link);
                 this.h2_flush(io, link)
             })
             .unwrap_or(Step::Close)
@@ -1491,6 +1575,10 @@ mod imp {
                     Phase2::Parked { until } if until <= now => Some((*id, s.phase)),
                     Phase2::Sending { stall, .. } if stall <= now => Some((*id, s.phase)),
                     Phase2::Next if s.body_open && s.ex.env.deadline <= now => Some((*id, s.phase)),
+                    #[cfg(feature = "ws")]
+                    Phase2::Tunnel if s.ws.as_ref().is_some_and(|w| w.timer <= now) => {
+                        Some((*id, s.phase))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -1511,6 +1599,8 @@ mod imp {
                     Phase2::Sending { .. } | Phase2::Next => {
                         self.h2_abort_stream(link, id, ErrorCode::CANCEL, RequestEnd::TimedOut)
                     }
+                    #[cfg(feature = "ws")]
+                    Phase2::Tunnel => self.h2_ws_timer(io, link, id),
                     _ => {
                         self.h2_cancel_deferred(link, id);
                         self.h2_refuse(
@@ -1552,6 +1642,10 @@ mod imp {
                 let ids: Vec<u32> = link.streams.keys().copied().collect();
                 for id in ids {
                     this.h2_end_stream(link, id, end);
+                }
+                #[cfg(feature = "ws")]
+                if link.ws_registered {
+                    this.shared.control.unregister_upgraded(this.connection);
                 }
             });
             self.h2 = None;

@@ -359,6 +359,9 @@ pub struct HeadContext<'c> {
     /// Whether a request naming another host than the TLS server name is
     /// refused (the listener did not `allow_sni_mismatch`).
     pub(crate) sni_check: bool,
+    /// An HTTP/2 extended `CONNECT` for `websocket` (RFC 8441).
+    #[cfg(feature = "h2")]
+    pub(crate) h2_websocket: bool,
 }
 
 impl HeadContext<'_> {

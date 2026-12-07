@@ -35,14 +35,14 @@ use crate::ws::{WebSocketConn, WsLink, WsMessage};
 
 /// How long a close handshake serve-net started waits for the client's Close.
 #[cfg(feature = "ws")]
-const CLOSE_WAIT: Duration = Duration::from_secs(5);
+pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// Message capacity a connection keeps between messages.
 #[cfg(feature = "ws")]
 const MESSAGE_RETAIN: usize = 64 * 1024;
 
 /// What the worker does about a close a `WsSender` asked for.
 #[cfg(feature = "ws")]
-enum SenderClose {
+pub(super) enum SenderClose {
     /// None asked for, or the connection is closing already.
     None,
     /// Messages queued before it still wait for room.
@@ -345,7 +345,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     /// Moves what `WsSender`s queued into ws-net, in order, while the output
     /// budget has room; the rest waits for the next drive (a write finished).
     /// A close asked for comes last, once everything ahead of it moved.
-    fn ws_take_outbox(link: &mut WsLink) -> SenderClose {
+    pub(super) fn ws_take_outbox(link: &mut WsLink) -> SenderClose {
         let mut state = link.outbox.lock();
         if link.conn.state() != ws_net::State::Open {
             // Closing from either side already: that handshake stands.
@@ -413,13 +413,29 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         }
     }
 
-    /// After the 101 left: `upgraded`, the HTTP engine's memory back, the
-    /// timers, and `opened`.
+    /// After the 101 left: the HTTP engine's memory back, the timers, then
+    /// `upgraded` and `opened`.
     fn ws_open<I: Io>(&mut self, io: &mut I, link: &mut WsLink) {
         // A drain tells this connection, so it can send its 1001 (D-092).
         self.shared
             .control
             .register_upgraded(self.connection, io.waker());
+        // The HTTP engine and the body buffer are not used again.
+        self.engine.reset();
+        let _ = self.engine.shrink_idle();
+        self.ex.body = Vec::new();
+        let now = io.now();
+        link.last_input = now;
+        link.timer = now + link.interval;
+        io.set_idle_timeout(Some(link.interval * 2 + CLOSE_WAIT));
+        Self::ws_idle(io, link);
+        self.ws_announce(link);
+    }
+
+    /// `upgraded`, then `opened` (and from then on `closed` is owed), each
+    /// under the panic option. The envelope is the exchange's: the
+    /// connection's, or over HTTP/2 the stream's.
+    pub(super) fn ws_announce(&mut self, link: &mut WsLink) {
         let shared = Arc::clone(&self.shared);
         let conn = UpgradedConn {
             env: self.ex.env.clone(),
@@ -435,15 +451,6 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         } else {
             shared.service.upgraded(&self.ex.env, conn);
         }
-        // The HTTP engine and the body buffer are not used again.
-        self.engine.reset();
-        let _ = self.engine.shrink_idle();
-        self.ex.body = Vec::new();
-        let now = io.now();
-        link.last_input = now;
-        link.timer = now + link.interval;
-        io.set_idle_timeout(Some(link.interval * 2 + CLOSE_WAIT));
-        Self::ws_idle(io, link);
         if link.finish || link.conn.state() != ws_net::State::Open {
             // `upgraded` panicked: the socket closes without `opened`.
             return;
@@ -471,7 +478,12 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     /// Feeds input to ws-net and hands every complete message to the
     /// service. Stops while the client is not reading. `None`: a checkpoint
     /// killed the connection.
-    fn ws_read<I: Io>(&mut self, io: &mut I, link: &mut WsLink, input: &[u8]) -> Option<usize> {
+    pub(super) fn ws_read<I: Io>(
+        &mut self,
+        io: &mut I,
+        link: &mut WsLink,
+        input: &[u8],
+    ) -> Option<usize> {
         let mut consumed = 0;
         loop {
             if link.conn.output().len() >= link.max_pending {
@@ -642,7 +654,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         link.timer = Instant::now() + CLOSE_WAIT;
     }
 
-    fn ws_close(&mut self, link: &mut WsLink, code: ws_net::CloseCode, reason: &str) {
+    pub(super) fn ws_close(&mut self, link: &mut WsLink, code: ws_net::CloseCode, reason: &str) {
         if link.conn.state() == ws_net::State::Open {
             let _ = link.conn.close(code, reason);
             link.code = Some(code.as_u16());
