@@ -21,7 +21,7 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use h2_net::ErrorCode;
-    use h2_net::conn::{Config, ConnError, Event, SendError, ServerConn};
+    use h2_net::conn::{Config, ConnError, Event, PriorityParams, SendError, ServerConn};
     use h2_net::frame::StreamId;
     use http_net::{Method, OwnedRequestHead};
 
@@ -49,6 +49,10 @@ mod imp {
         shutting_down: bool,
         /// Close once the output is written.
         closing: bool,
+        /// The incremental stream served first in the last pass: the next
+        /// pass starts after it, so incremental replies of one urgency take
+        /// turns (RFC 9218 section 10).
+        turn: u32,
     }
 
     struct H2Stream<F: Family> {
@@ -70,6 +74,9 @@ mod imp {
         /// Their window stays shut until then: the backpressure that holds a
         /// fast sender to the service's pace.
         held: usize,
+        /// The reply's own `priority` field, which the service set: it
+        /// outranks the client's signal (RFC 9218 section 8).
+        prio: Option<PriorityParams>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,6 +177,7 @@ mod imp {
                 dates: http_net::DateCache::new(),
                 shutting_down: false,
                 closing: false,
+                turn: 0,
             }));
             self.state = State::Http2;
             io.set_phase(Phase::Idle);
@@ -396,6 +404,7 @@ mod imp {
                 last: false,
                 body_open: false,
                 held: 0,
+                prio: None,
             };
             let _ = link.streams.insert(id, st);
             match admission {
@@ -966,6 +975,11 @@ mod imp {
             }
             let status = reply.status;
             let streamed = reply.streamed;
+            let prio = reply
+                .fields
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("priority"))
+                .map(|(_, v)| PriorityParams::parse(v));
             let close = outcome == Outcome::Close || reply.close;
             let stream = StreamId::masked(id);
             let ended = if streamed {
@@ -993,19 +1007,21 @@ mod imp {
                 st.phase = Phase2::Sending { sent: 0, stall };
                 st.streamed = streamed;
                 st.last = last || head_only;
+                st.prio = prio;
             }
             if close && last && !link.shutting_down {
                 link.conn.shutdown();
                 link.shutting_down = true;
                 self.end.get_or_insert(EndReason::ServiceClosed);
             }
-            if streamed && ended {
-                // `HEAD`, a bodiless status, or an empty last part: the head
-                // was the reply, and the service is not called again.
+            if ended {
+                // `HEAD`, a bodiless status, an empty body, or an empty last
+                // part: the head was the reply, and the service is not called
+                // again.
                 self.h2_end_stream(link, id, RequestEnd::Replied);
-                return;
             }
-            self.h2_send_body(link, id, now);
+            // The body goes out in `h2_resume_sending`, in priority order
+            // with every other stream's, in the same pass.
         }
 
         /// Sends what the windows allow of a reply's body, or of a streamed
@@ -1093,22 +1109,52 @@ mod imp {
                 Piece,
             }
             let now = io.now();
-            let waiting: Vec<(u32, Due)> = link
+            let turn = link.turn;
+            let mut waiting: Vec<(Rank, u32, Due)> = link
                 .streams
                 .iter()
-                .filter_map(|(id, s)| match s.phase {
-                    Phase2::Sending { .. } => Some((*id, Due::Send)),
-                    Phase2::Next if s.body_open => piece_ready(s).then_some((*id, Due::Piece)),
-                    Phase2::Next => Some((*id, Due::Part)),
-                    Phase2::Reading => piece_ready(s).then_some((*id, Due::Piece)),
-                    Phase2::Parked { .. } => None,
+                .filter_map(|(id, s)| {
+                    let due = match s.phase {
+                        Phase2::Sending { .. } => Due::Send,
+                        Phase2::Next if s.body_open => piece_ready(s).then_some(Due::Piece)?,
+                        Phase2::Next => Due::Part,
+                        Phase2::Reading => piece_ready(s).then_some(Due::Piece)?,
+                        Phase2::Parked { .. } => return None,
+                    };
+                    let p = s
+                        .prio
+                        .or_else(|| link.conn.priority(StreamId::masked(*id)))
+                        .unwrap_or_default();
+                    Some((rank(p, *id, turn), *id, due))
                 })
                 .collect();
-            for (id, due) in waiting {
+            if waiting.len() > 1 {
+                waiting.sort_unstable_by_key(|w| (w.0, w.1));
+            }
+            let mut turned = false;
+            for (rank, id, due) in waiting {
+                let before = link.conn.output().len();
                 match due {
                     Due::Send => self.h2_send_body(link, id, now),
                     Due::Part => self.h2_next_part(io, link, id, None),
-                    Due::Piece => self.h2_feed(io, link, id),
+                    Due::Piece => {
+                        self.h2_feed(io, link, id);
+                        // A whole reply the piece brought goes out in its
+                        // place in the order.
+                        if link
+                            .streams
+                            .get(&id)
+                            .is_some_and(|s| matches!(s.phase, Phase2::Sending { .. }))
+                        {
+                            self.h2_send_body(link, id, now);
+                        }
+                    }
+                }
+                // The first incremental stream that wrote had its turn: the
+                // next pass starts after it. A pass with no room moves no one.
+                if rank.incremental && !turned && link.conn.output().len() > before {
+                    link.turn = id;
+                    turned = true;
                 }
             }
         }
@@ -1557,6 +1603,25 @@ mod imp {
                 }
                 false
             }
+        }
+    }
+
+    /// Where a stream stands in a sending pass (RFC 9218 section 10): the
+    /// most urgent first; within an urgency, replies that are only useful
+    /// whole one at a time in stream order, then incremental ones taking
+    /// turns, starting after the one that went first last time.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct Rank {
+        urgency: u8,
+        incremental: bool,
+        wrapped: bool,
+    }
+
+    fn rank(p: PriorityParams, id: u32, turn: u32) -> Rank {
+        Rank {
+            urgency: p.urgency,
+            incremental: p.incremental,
+            wrapped: p.incremental && id <= turn,
         }
     }
 
