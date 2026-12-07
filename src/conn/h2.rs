@@ -1444,9 +1444,7 @@ mod imp {
                     Phase2::Reading if s.ex.env.deadline <= now => Some((*id, s.phase)),
                     Phase2::Parked { until } if until <= now => Some((*id, s.phase)),
                     Phase2::Sending { stall, .. } if stall <= now => Some((*id, s.phase)),
-                    Phase2::Next if s.body_open && s.ex.env.deadline <= now => {
-                        Some((*id, s.phase))
-                    }
+                    Phase2::Next if s.body_open && s.ex.env.deadline <= now => Some((*id, s.phase)),
                     _ => None,
                 })
                 .collect();

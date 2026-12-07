@@ -17,8 +17,8 @@ use h2_net::frame::SettingId;
 use serve_net::engine::RefusalKind;
 use serve_net::{
     BodyPolicy, EngineChoice, Envelope, Finished, HeadAction, HttpBody, HttpHead, HttpReply,
-    HttpRequest, HttpService, Ingress, Limits, ListenerSpec, Observer, Outcome, Profile,
-    ProfileId, ProxySource, RequestEnd, Server, TrustedProxies,
+    HttpRequest, HttpService, Ingress, Limits, ListenerSpec, Observer, Outcome, Profile, ProfileId,
+    ProxySource, RequestEnd, Server, TrustedProxies,
 };
 
 use h2c::H2c;
@@ -152,7 +152,10 @@ fn test_h2_upload_arrives_in_pieces_then_one_empty_last() {
     let mut c = client(&server);
     c.open(1, "POST", "/up");
     c.data(1, b"abc", false);
-    assert!(wait(|| seen.calls("/up") == 1), "the first piece never came");
+    assert!(
+        wait(|| seen.calls("/up") == 1),
+        "the first piece never came"
+    );
     c.data(1, b"def", false);
     assert!(wait(|| seen.calls("/up") == 2));
     assert!(!c.until_within(Duration::from_millis(50), |c| c.finished(1)));
@@ -174,7 +177,10 @@ fn test_h2_upload_arrives_in_pieces_then_one_empty_last() {
     c.data(3, b"xy", true);
     assert!(c.until(|c| c.finished(3)));
     assert_eq!(body_text(&c, 3), "2");
-    assert_eq!(seen.of("/next"), vec![(b"xy".to_vec(), false), (Vec::new(), true)]);
+    assert_eq!(
+        seen.of("/next"),
+        vec![(b"xy".to_vec(), false), (Vec::new(), true)]
+    );
     assert!(errors.0.lock().unwrap().is_empty());
     let _ = server.drain(Duration::from_secs(2));
 }
@@ -398,7 +404,12 @@ fn test_h2_upload_waits_for_the_reply_part_to_leave() {
     assert_eq!(a.body, want);
     assert_eq!(seen.whole("/echo"), want);
     let pieces = seen.of("/echo");
-    assert_eq!(pieces.len(), 3, "the held pieces come as one: {}", pieces.len());
+    assert_eq!(
+        pieces.len(),
+        3,
+        "the held pieces come as one: {}",
+        pieces.len()
+    );
     assert_eq!(pieces[1].0.len(), 8192);
     assert!(pieces[2].1 && pieces[2].0.is_empty());
     assert!(errors.0.lock().unwrap().is_empty());
