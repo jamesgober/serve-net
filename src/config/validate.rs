@@ -511,21 +511,15 @@ fn limits(subject: Subject, l: &Limits, f: &mut Findings) {
             "use a request_timeout of at most 1 h (default 30 s)",
         );
     }
-    if let Some(grace) = l.silent_grace {
-        if grace < range::SILENT_MIN {
-            out(
-                f,
-                "silent_grace is below 10 ms",
-                "use a silent_grace of at least 10 ms (default 1 s), or None to never shed",
-            );
-        } else if grace >= l.head_timeout {
-            f.error(
-                RuleId::DeadlineOrder,
-                subject.clone(),
-                "silent_grace is not shorter than head_timeout",
-                "lower silent_grace below head_timeout, or set it to None to never shed",
-            );
-        }
+    // A grace at or past `head_timeout` is allowed and never sheds: the
+    // head deadline closes those connections first. Refusing it would
+    // refuse every `head_timeout` under the default grace (D-131).
+    if l.silent_grace.is_some_and(|g| g < range::SILENT_MIN) {
+        out(
+            f,
+            "silent_grace is below 10 ms",
+            "use a silent_grace of at least 10 ms (default 1 s), or None to never shed",
+        );
     }
     if l.request_timeout < l.head_timeout {
         f.error(
@@ -1060,6 +1054,15 @@ mod tests {
         let f = d(Limits::new()
             .head_timeout(Duration::from_millis(100))
             .request_timeout(Duration::from_millis(100)));
+        assert!(f.errors.is_empty(), "{:?}", rules(&f));
+        let f = d(Limits::new().silent_grace(Some(Duration::from_millis(9))));
+        assert!(rules(&f).contains(&RuleId::DeadlineRange));
+        // A grace past head_timeout never sheds, and is not refused.
+        let f = d(Limits::new()
+            .head_timeout(Duration::from_millis(500))
+            .silent_grace(Some(Duration::from_secs(5))));
+        assert!(f.errors.is_empty(), "{:?}", rules(&f));
+        let f = d(Limits::new().silent_grace(None));
         assert!(f.errors.is_empty(), "{:?}", rules(&f));
         let f = d(Limits::new().max_connections(0));
         assert!(rules(&f).contains(&RuleId::ZeroCap));

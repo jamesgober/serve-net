@@ -1790,7 +1790,7 @@ impl Limits {
     pub const fn max_deferred_per_worker(self, n: u32) -> Self;       // default 4,096
     pub const fn max_connections(self, n: u32) -> Self;               // soft cap, server-wide
     pub const fn hard_cap_headroom(self, n: u32) -> Self;             // default max_connections / 8, at least 16
-    pub const fn silent_grace(self, grace: Option<Duration>) -> Self; // 0.11.1: default Some(1 s); None never sheds; 10 ms to below head_timeout
+    pub const fn silent_grace(self, grace: Option<Duration>) -> Self; // 0.11.1: default Some(1 s); None never sheds; at least 10 ms
     pub const fn linger(self, total: Duration, bytes: u32) -> Self;   // default 2 s, 64 KiB
     pub const fn engine_limits(self, limits: http_net::Limits) -> Self;   // feature http1
 }

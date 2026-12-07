@@ -175,8 +175,9 @@ impl Limits {
     /// shed. Shed connections count in [`Stats::shed`](crate::Stats::shed)
     /// and end with [`EndReason::ShedSilent`](crate::EndReason::ShedSilent).
     ///
-    /// Default `Some(1 s)`; `None` never sheds. At least 10 ms and shorter
-    /// than `head_timeout`.
+    /// Default `Some(1 s)`; `None` never sheds. At least 10 ms; a grace at or
+    /// past `head_timeout` never sheds either, since the head deadline closes
+    /// those connections first.
     ///
     /// ```
     /// use serve_net::Limits;
