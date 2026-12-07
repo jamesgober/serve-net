@@ -571,12 +571,19 @@ fn test_loopback_drain_with_slow_request_in_flight() {
 /// NFR-19 in miniature: connections opened and closed in rounds at the soft
 /// cap. A seat, an admission slot, or a connection that leaked would show as a
 /// 503 in a later round or as an open connection at the end.
+///
+/// A round waits for serve-net to report every end, not for net-io's open
+/// count: net-io lets go of a connection before it calls the session's
+/// `on_close`, which is where the seat comes back, so a round that started on
+/// net-io's count alone could meet a seat a few microseconds from free.
 #[test]
 fn test_loopback_rounds_at_the_soft_cap_leak_nothing() {
     use serve_net::{Limits, ListenerSpec, Server};
+    let seen = std::sync::Arc::new(Seen::default());
     let server = Server::builder()
         .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
         .limits(Limits::new().max_connections(8))
+        .observer(Ends(std::sync::Arc::clone(&seen)))
         .serve(serve_net::handler(|_req, reply| {
             reply.text(200, "ok");
         }))
@@ -597,10 +604,12 @@ fn test_loopback_rounds_at_the_soft_cap_leak_nothing() {
         assert!(busy.starts_with("HTTP/1.1 503"), "round {round}: {busy}");
         drop(extra);
         drop(conns);
+        let ended = 9 * (round + 1);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while server.stats().transport.open > 0 && std::time::Instant::now() < deadline {
+        while seen.ends.lock().unwrap().len() < ended && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(seen.ends.lock().unwrap().len(), ended, "round {round}");
         assert_eq!(server.stats().transport.open, 0, "round {round}");
     }
     let stats = server.stats();

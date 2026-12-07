@@ -264,7 +264,9 @@ pub(crate) struct ServeSession<F: Family, S: Service<F>, H: Hooks> {
     /// The exchange deadline [`NetIo`] held back while output was queued;
     /// set once net-io sent it (D-126).
     held: Option<Instant>,
-    _seat: Seat,
+    /// Given back in `on_close`, before the end is reported, so an observer
+    /// that saw the end never meets a cap still counting this connection.
+    seat: Option<Seat>,
 }
 
 impl<F: Family, S: Service<F>, H: Hooks> ServeSession<F, S, H> {
@@ -405,6 +407,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
     }
 
     fn on_close(&mut self, _info: &ConnectionInfo, reason: CloseReason) {
+        self.seat = None;
         self.conn.on_close(reason);
     }
 }
@@ -538,7 +541,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> Factory<F, S, H> {
             resume: None,
             rearm: false,
             held: None,
-            _seat: seat,
+            seat: Some(seat),
         })
     }
 }
