@@ -571,12 +571,19 @@ fn test_loopback_drain_with_slow_request_in_flight() {
 /// NFR-19 in miniature: connections opened and closed in rounds at the soft
 /// cap. A seat, an admission slot, or a connection that leaked would show as a
 /// 503 in a later round or as an open connection at the end.
+///
+/// A round waits for serve-net to report every end, not for net-io's open
+/// count: net-io lets go of a connection before it calls the session's
+/// `on_close`, which is where the seat comes back, so a round that started on
+/// net-io's count alone could meet a seat a few microseconds from free.
 #[test]
 fn test_loopback_rounds_at_the_soft_cap_leak_nothing() {
     use serve_net::{Limits, ListenerSpec, Server};
+    let seen = std::sync::Arc::new(Seen::default());
     let server = Server::builder()
         .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
         .limits(Limits::new().max_connections(8))
+        .observer(Ends(std::sync::Arc::clone(&seen)))
         .serve(serve_net::handler(|_req, reply| {
             reply.text(200, "ok");
         }))
@@ -597,10 +604,12 @@ fn test_loopback_rounds_at_the_soft_cap_leak_nothing() {
         assert!(busy.starts_with("HTTP/1.1 503"), "round {round}: {busy}");
         drop(extra);
         drop(conns);
+        let ended = 9 * (round + 1);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while server.stats().transport.open > 0 && std::time::Instant::now() < deadline {
+        while seen.ends.lock().unwrap().len() < ended && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(seen.ends.lock().unwrap().len(), ended, "round {round}");
         assert_eq!(server.stats().transport.open, 0, "round {round}");
     }
     let stats = server.stats();
@@ -1259,10 +1268,55 @@ fn own_cpu_ticks(file: &mut std::fs::File) -> u64 {
     f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
 }
 
+/// The listening socket's accept queue on `port` (connections the kernel
+/// finished that the server has not accepted), from `/proc/net/tcp` opened
+/// beforehand.
+#[cfg(target_os = "linux")]
+fn listen_queue(file: &mut std::fs::File, port: u16) -> Option<u64> {
+    use std::io::Seek;
+    let mut table = String::new();
+    file.rewind().ok()?;
+    file.read_to_string(&mut table).ok()?;
+    let local = format!(":{port:04X}");
+    table.lines().skip(1).find_map(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // Field 3 is the state (0A: listening); field 4 is tx_queue:rx_queue,
+        // and rx_queue is the accept queue's length for a listener.
+        if f.len() > 4 && f[1].ends_with(&local) && f[3] == "0A" {
+            u64::from_str_radix(f[4].split(':').nth(1)?, 16).ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// How many descriptors the process can still open, by opening them; they
+/// are closed again before this returns.
+#[cfg(target_os = "linux")]
+fn free_descriptors() -> usize {
+    let mut probe = Vec::new();
+    while let Ok(f) = std::fs::File::open("/dev/null") {
+        probe.push(f);
+        if probe.len() >= 1024 {
+            break;
+        }
+    }
+    probe.len()
+}
+
 /// T-32: with every descriptor in use, accept fails with EMFILE. The accept
 /// loop backs off instead of spinning, and serving resumes once descriptors
 /// come free. The test runs itself again under `ulimit -n 128`, since the
 /// limit is per process.
+///
+/// The default connection cap is sized from the descriptor limit: 47 here.
+/// The test keeps a quarter of its connections, at most about 29, so they
+/// fit under it whichever of them the server had accepted. Keeping half did
+/// not: when the server was slow to accept before the descriptors ran out,
+/// the kept connections were accepted afterwards and filled the cap, and
+/// every new connection got the busy 503 until `head_timeout` closed the
+/// silent ones. That is the cap working, not the accept loop failing. Set
+/// `SERVE_NET_T32_REPORT` to print the counts.
 #[cfg(target_os = "linux")]
 #[test]
 fn test_t32_descriptor_exhaustion_does_not_spin_the_accept_loop() {
@@ -1291,6 +1345,8 @@ fn test_t32_descriptor_exhaustion_does_not_spin_the_accept_loop() {
         .unwrap();
     let addr = server.local_addr().unwrap();
     let mut stat = std::fs::File::open("/proc/self/stat").unwrap();
+    let mut tcp = std::fs::File::open("/proc/net/tcp").unwrap();
+    let net = server.server_handle();
     // Fill the table: each connection costs the client a descriptor, and the
     // server one more once it accepts.
     let mut held = Vec::new();
@@ -1308,25 +1364,67 @@ fn test_t32_descriptor_exhaustion_does_not_spin_the_accept_loop() {
     let spent = own_cpu_ticks(&mut stat) - before;
     assert!(spent < 30, "{spent} ticks of CPU in a second of exhaustion");
     // Descriptors come free: serving resumes.
-    held.truncate(held.len() / 2);
+    let filled = held.len();
+    let exhausted = net.stats();
+    let queued = listen_queue(&mut tcp, addr.port());
+    held.truncate(held.len() / 4);
+    let start = std::time::Instant::now();
     let mut served = false;
+    // How each try ended, for a failure.
+    let mut tries: Vec<String> = Vec::new();
     for _ in 0..50 {
-        if let Ok(mut s) = TcpStream::connect(addr) {
-            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-            if s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-                .is_ok()
-            {
-                let mut got = Vec::new();
-                let _ = s.read_to_end(&mut got);
-                if got.starts_with(b"HTTP/1.1 200") {
-                    served = true;
-                    break;
+        let at = start.elapsed().as_millis();
+        match TcpStream::connect(addr) {
+            Err(e) => tries.push(format!("{at}ms connect {:?}", e.kind())),
+            Ok(mut s) => {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                match s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") {
+                    Err(e) => tries.push(format!("{at}ms write {:?}", e.kind())),
+                    Ok(()) => {
+                        let mut got = Vec::new();
+                        let read = s.read_to_end(&mut got).map_err(|e| e.kind());
+                        if got.starts_with(b"HTTP/1.1 200") {
+                            served = true;
+                            break;
+                        }
+                        let head = String::from_utf8_lossy(&got[..got.len().min(40)]);
+                        tries.push(format!("{at}ms read {read:?} {head:?}"));
+                    }
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(served, "nothing served after descriptors came free");
+    if !served || std::env::var_os("SERVE_NET_T32_REPORT").is_some() {
+        let after = net.stats();
+        let closes: Vec<_> = after.closes().map(|(r, n)| (r.as_str(), n)).collect();
+        let report = format!(
+            "served {served}\n\
+             filled {filled} client connections, kept {}; accept queue {queued:?} at \
+             exhaustion, {:?} now; {} descriptors free now\n\
+             net-io at exhaustion: accepted {} open {} closed {} pressure {}\n\
+             net-io now: accepted {} open {} closed {} pressure {} refused {} closes {closes:?}\n\
+             tries ({}): {tries:?}",
+            held.len(),
+            listen_queue(&mut tcp, addr.port()),
+            free_descriptors(),
+            exhausted.accepted,
+            exhausted.open,
+            exhausted.closed,
+            exhausted.descriptor_pressure,
+            after.accepted,
+            after.open,
+            after.closed,
+            after.descriptor_pressure,
+            after.refused,
+            tries.len(),
+        );
+        assert!(
+            served,
+            "nothing served after descriptors came free\n{report}"
+        );
+        eprintln!("T32 {report}");
+    }
     drop(held);
     let _ = server.drain(Duration::from_secs(2));
 }
