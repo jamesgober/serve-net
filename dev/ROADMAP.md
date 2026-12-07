@@ -181,13 +181,16 @@ Sized streamed replies and streamed replies over HTTP/2, which web-net's `Body::
 ## v0.10.x - Patches
 - [x] 0.10.1 (2026-12-03): a deadline set while output is queued waits until the output is sent, so the idle trim, the next request's deadline, a WebSocket ping, or an HTTP/2 stream deadline no longer resets a connection whose client is slow to read the last of a reply; a reply that runs out of `reply_timeout` before its first byte is a 503 with `retry-after: 1` (D-126). `tests/deadlines.rs`.
 
-## v0.11.0 - Drains
+## v0.11.0 - Drains (DONE, 2026-12-07)
 net-io 0.8 and ws-net 0.10, both re-exported, so a minor version; the beta moves to 0.12.0 (D-127).
 - [x] net-io 0.8 (D-127): `Session::on_drain` gives a WebSocket between messages its close handshake and an idle HTTP/2 connection a GOAWAY; the drain grace for a connection with nothing sent yet (`first_request_grace`, net-io's default); `ListenerSpec::workers`; the linger after a reply sent while idle (D-102's `set_phase(Sending)` kept, harmless). `DrainReport::stuck` reads net-io's count of threads left behind. `tests/drain.rs`, `tests/websocket.rs`, `tests/reload.rs`.
 - [x] ws-net 0.10.
 - [x] A WebSocket member that pauses reading past the next ping is not cut (the 0.10.1 fix, now tested: `tests/deadlines.rs`).
 - [x] tls-net 0.11.1 (2026-12-04), the first that accepts net-io 0.8: serve-net's TLS and ALPN tests, and any program that pairs serve-net with tls-net, need both on one net-io.
-- [ ] The 24 h soak (`compare soak`) on net-io 0.8 (D-108), since 0.8 changes the drain and the linger: on GitHub Actions as a chain of runs of 330 minutes (`.github/workflows/soak.yml`), one long job at a time, so it does not share a machine with other work. 0.11.0 is tagged and published once it is clean. `tests/restart.rs` and the soft-cap loopback test run in every gate.
+- [x] The 24 h soak (`compare soak`) on net-io 0.8 (D-108), since 0.8 changes the drain and the linger: on GitHub Actions as a chain of runs of 330 minutes (`.github/workflows/soak.yml`), one long job at a time, so it does not share a machine with other work. 0.11.0 is tagged and published once it is clean. `tests/restart.rs` and the soft-cap loopback test run in every gate.
+
+## v0.11.x - Patches
+- [ ] 0.11.1: a full soft cap sheds the oldest connection that has not sent a full request head and is past `Limits::silent_grace` (1 s by default) instead of refusing the new one; counted in `Stats::shed` and `Stats::shed_silent`, ended as `EndReason::ShedSilent` (D-131). `tests/loopback.rs`, `tests/websocket.rs`. T-32's test kept connections that filled the default cap; it keeps a quarter now, and a seat comes back before the connection's end is reported (D-130).
 
 ## v0.12.0 - Beta
 Exit: a production site served for two weeks without a serve-net defect; no API change needed by the first real wrapper that is not already made; no API change across two beta releases; every document complete.

@@ -619,6 +619,191 @@ fn test_loopback_rounds_at_the_soft_cap_leak_nothing() {
     assert_eq!(report.killed, 0);
 }
 
+/// Opens `n` connections that never send a byte, a few milliseconds apart
+/// so the first is the oldest, and waits until the server holds them all.
+fn silent(server: &serve_net::Running, addr: SocketAddr, n: usize) -> Vec<TcpStream> {
+    let held: Vec<TcpStream> = (0..n)
+        .map(|_| {
+            let c = connect(addr);
+            std::thread::sleep(Duration::from_millis(5));
+            c
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while server.stats().transport.open < n as u64 {
+        assert!(std::time::Instant::now() < deadline, "{:?}", server.stats());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    held
+}
+
+/// Whether the server closed `c` (end of stream or a reset) within `wait`.
+fn closed_within(c: &mut TcpStream, wait: Duration) -> bool {
+    c.set_read_timeout(Some(wait)).unwrap();
+    let mut buf = [0u8; 64];
+    match c.read(&mut buf) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+    }
+}
+
+/// D-131: a cap full of connections that never spoke does not lock real
+/// clients out until `head_timeout`. Past the grace, a new connection sheds
+/// the oldest silent one and is served at once.
+#[test]
+fn test_loopback_silent_connections_make_room_for_a_real_client() {
+    use serve_net::{EndReason, Limits, ListenerSpec, Server};
+    let seen = std::sync::Arc::new(Seen::default());
+    let server = Server::builder()
+        .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
+        .limits(Limits::new().max_connections(8))
+        .observer(Ends(std::sync::Arc::clone(&seen)))
+        .serve(serve_net::handler(|_req, reply| {
+            reply.text(200, "ok");
+        }))
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let mut held = silent(&server, addr, 8);
+    // Past the default grace of 1 s.
+    std::thread::sleep(Duration::from_millis(1_200));
+    let started = std::time::Instant::now();
+    let mut c = connect(addr);
+    let a = exchange(&mut c, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    let took = started.elapsed();
+    assert!(a.starts_with("HTTP/1.1 200"), "{a}");
+    assert!(took < Duration::from_secs(1), "served after {took:?}");
+    // The oldest silent connection was closed for it, and only that one.
+    assert!(closed_within(&mut held[0], Duration::from_secs(2)));
+    for (i, h) in held.iter_mut().enumerate().skip(1) {
+        assert!(
+            !closed_within(h, Duration::from_millis(20)),
+            "silent connection {i} closed too"
+        );
+    }
+    let stats = server.stats();
+    assert_eq!((stats.shed, stats.shed_silent), (1, 1), "{stats:?}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !seen.ends.lock().unwrap().contains(&EndReason::ShedSilent) {
+        assert!(std::time::Instant::now() < deadline, "{:?}", seen.ends);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The next client sheds the next oldest.
+    let mut d = connect(addr);
+    let b = exchange(&mut d, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(b.starts_with("HTTP/1.1 200"), "{b}");
+    assert!(closed_within(&mut held[1], Duration::from_secs(2)));
+    assert_eq!(server.stats().shed_silent, 2);
+}
+
+/// A client that meets a cap of silent connections still inside their grace
+/// is refused with the usual 503 and `retry-after: 1`; its retry a second
+/// later is served. Nothing younger than the grace is shed.
+#[test]
+fn test_loopback_silent_connections_inside_the_grace_are_kept() {
+    use serve_net::{Limits, ListenerSpec, Server};
+    let server = Server::builder()
+        .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
+        .limits(
+            Limits::new()
+                .max_connections(4)
+                .silent_grace(Some(Duration::from_millis(600))),
+        )
+        .serve(serve_net::handler(|_req, reply| {
+            reply.text(200, "ok");
+        }))
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let mut held = silent(&server, addr, 4);
+    let mut c = connect(addr);
+    let busy = exchange(&mut c, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(busy.starts_with("HTTP/1.1 503"), "{busy}");
+    assert!(busy.contains("retry-after: 1"), "{busy}");
+    assert_eq!(server.stats().shed_silent, 0);
+    for h in &mut held {
+        assert!(!closed_within(h, Duration::from_millis(20)));
+    }
+    // As a client honouring retry-after would.
+    std::thread::sleep(Duration::from_secs(1));
+    let mut retry = connect(addr);
+    let a = exchange(&mut retry, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(a.starts_with("HTTP/1.1 200"), "{a}");
+    assert_eq!(server.stats().shed_silent, 1);
+}
+
+/// Shedding never takes a connection that sent a full head: one waiting for
+/// the rest of its body, one between keep-alive requests. With the cap full
+/// of those, a new client is refused, and the request in progress finishes.
+#[test]
+fn test_loopback_connections_that_spoke_are_never_shed() {
+    use serve_net::{Limits, ListenerSpec, Server};
+    let server = Server::builder()
+        .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
+        .limits(
+            Limits::new()
+                .max_connections(4)
+                .silent_grace(Some(Duration::from_millis(100))),
+        )
+        .serve(serve_net::handler(|_req, reply| {
+            reply.text(200, "ok");
+        }))
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let mut mid: Vec<TcpStream> = (0..2)
+        .map(|_| {
+            let mut c = connect(addr);
+            c.write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n")
+                .unwrap();
+            c
+        })
+        .collect();
+    let mut idle: Vec<TcpStream> = (0..2)
+        .map(|_| {
+            let mut c = connect(addr);
+            let a = exchange(&mut c, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+            assert!(a.starts_with("HTTP/1.1 200"), "{a}");
+            c
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(400));
+    let mut c = connect(addr);
+    let busy = exchange(&mut c, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(busy.starts_with("HTTP/1.1 503"), "{busy}");
+    assert_eq!(server.stats().shed_silent, 0);
+    for m in &mut mid {
+        let a = exchange(m, b"body");
+        assert!(a.starts_with("HTTP/1.1 200"), "{a}");
+    }
+    for i in &mut idle {
+        let a = exchange(i, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(a.starts_with("HTTP/1.1 200"), "{a}");
+    }
+}
+
+/// `silent_grace(None)` turns shedding off: the cap refuses as before.
+#[test]
+fn test_loopback_silent_grace_none_never_sheds() {
+    use serve_net::{Limits, ListenerSpec, Server};
+    let server = Server::builder()
+        .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
+        .limits(Limits::new().max_connections(2).silent_grace(None))
+        .serve(serve_net::handler(|_req, reply| {
+            reply.text(200, "ok");
+        }))
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let _held = silent(&server, addr, 2);
+    std::thread::sleep(Duration::from_millis(1_200));
+    let mut c = connect(addr);
+    let busy = exchange(&mut c, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(busy.starts_with("HTTP/1.1 503"), "{busy}");
+    let stats = server.stats();
+    assert_eq!((stats.shed, stats.shed_silent), (1, 0), "{stats:?}");
+}
+
 /// A server behind the PROXY protocol that answers with what it learned.
 fn proxied(
     versions: serve_net::ProxyVersions,

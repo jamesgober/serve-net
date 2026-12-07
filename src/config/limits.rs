@@ -33,6 +33,7 @@ pub struct Limits {
     pub(crate) max_deferred_per_worker: u32,
     pub(crate) max_connections: Option<u32>,
     pub(crate) hard_cap_headroom: Option<u32>,
+    pub(crate) silent_grace: Option<Duration>,
     pub(crate) linger_total: Duration,
     pub(crate) linger_bytes: u32,
     #[cfg(feature = "http1")]
@@ -53,6 +54,7 @@ pub(crate) mod range {
     pub(crate) const PENDING_MAX: u32 = 64 * 1024 * 1024;
     pub(crate) const PIPELINED_MAX: u16 = 1024;
     pub(crate) const LINGER_MAX: Duration = Duration::from_secs(60);
+    pub(crate) const SILENT_MIN: Duration = Duration::from_millis(10);
 }
 
 impl Limits {
@@ -72,6 +74,7 @@ impl Limits {
             max_deferred_per_worker: 4096,
             max_connections: None,
             hard_cap_headroom: None,
+            silent_grace: Some(Duration::from_secs(1)),
             linger_total: Duration::from_secs(2),
             linger_bytes: 64 * 1024,
             #[cfg(feature = "http1")]
@@ -160,6 +163,32 @@ impl Limits {
     #[must_use]
     pub const fn hard_cap_headroom(mut self, n: u32) -> Self {
         self.hard_cap_headroom = Some(n);
+        self
+    }
+
+    /// How long a new connection may go without a full first request head
+    /// before a full soft connection cap may close it to make room for
+    /// another. When a cap is full, a new connection sheds the oldest such
+    /// connection under that cap and is served; only when there is none is
+    /// it refused with 503. A connection with a request in progress, a reply
+    /// going out, a WebSocket, or one between keep-alive requests is never
+    /// shed. Shed connections count in [`Stats::shed`](crate::Stats::shed)
+    /// and end with [`EndReason::ShedSilent`](crate::EndReason::ShedSilent).
+    ///
+    /// Default `Some(1 s)`; `None` never sheds. At least 10 ms and shorter
+    /// than `head_timeout`.
+    ///
+    /// ```
+    /// use serve_net::Limits;
+    /// use std::time::Duration;
+    ///
+    /// let tight = Limits::new().silent_grace(Some(Duration::from_millis(250)));
+    /// let never = Limits::new().silent_grace(None);
+    /// assert_ne!(tight, never);
+    /// ```
+    #[must_use]
+    pub const fn silent_grace(mut self, grace: Option<Duration>) -> Self {
+        self.silent_grace = grace;
         self
     }
 

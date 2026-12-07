@@ -625,6 +625,7 @@ where
             Some(shared_seats(soft, &profiles)),
             all_workers,
             workers.resolved() == DriverKind::Blocking,
+            clock.clone(),
         ));
 
         let mut global = transport

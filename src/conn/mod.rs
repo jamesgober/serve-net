@@ -39,6 +39,7 @@ use exchange::{Admission, Exchange, Gate, Start};
 
 mod exchange;
 mod h2;
+mod seat;
 pub(crate) mod session;
 #[cfg(all(test, feature = "http1"))]
 mod tests;
@@ -356,6 +357,9 @@ pub(crate) struct Conn<F: Family, S: Service<F>, H: Hooks> {
     /// A streamed reply's head has left.
     reply_stream: bool,
     first_byte: Option<Instant>,
+    /// The seat while the connection has not sent a full head and may be
+    /// shed to make room (D-131); taken at the first head.
+    quiet: Option<Arc<seat::Seat>>,
     /// Back between requests with the trim timer set (`IDLE_TRIM_AFTER`).
     trim_armed: bool,
     /// Reads that fed the current head so far.
@@ -489,6 +493,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             body_open: false,
             reply_stream: false,
             first_byte: None,
+            quiet: None,
             trim_armed: false,
             head_reads: 0,
             wipe,
@@ -617,6 +622,23 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     /// Lets `Offload` run this connection's service on a pool.
     pub(crate) fn offload_through(&mut self, service: Arc<dyn JobService<F>>) {
         self.ex.reply.job = Some(service);
+    }
+
+    /// The connection's seat may be shed until its first full head.
+    pub(crate) fn watch_seat(&mut self, seat: Arc<seat::Seat>) {
+        self.quiet = Some(seat);
+    }
+
+    /// A full head arrived (or the connection is answering without one):
+    /// it can no longer be shed. `false` when it was shed first; the
+    /// request must not be served, net-io is closing the connection.
+    pub(crate) fn speak(&mut self) -> bool {
+        self.quiet.take().is_none_or(|s| s.speak())
+    }
+
+    /// The connection was shed while silent (D-131).
+    pub(crate) fn shed_silent(&mut self) {
+        self.end = Some(EndReason::ShedSilent);
     }
 
     /// The connection is past `on_open`: a drain can no longer take it for idle.
@@ -1236,6 +1258,10 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
 
     /// The head is complete: normalization, `head`, admission, checkpoint.
     fn on_head<I: Io>(&mut self, io: &mut I) -> Option<Step> {
+        if !self.speak() {
+            self.state = State::Closed;
+            return Some(Step::Close);
+        }
         let now = io.now();
         let control = self.checkpoint();
         if control == ControlState::Stopping {
@@ -1821,6 +1847,8 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         status: u16,
         retry_after: Option<Duration>,
     ) -> Step {
+        // A refusal is a reply: the connection is not shed while it goes out.
+        let _ = self.speak();
         self.out.clear(self.wipe);
         self.out_sent = 0;
         self.tail = None;

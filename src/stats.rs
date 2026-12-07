@@ -48,8 +48,13 @@ pub struct Stats {
     pub replied: u64,
     /// Every refusal serve-net wrote (timeouts, limits, malformed, ingress).
     pub refused: u64,
-    /// Busy refusals from admission and soft caps.
+    /// Connections turned away for capacity: busy refusals from admission
+    /// and soft caps, and silent connections shed to make room.
     pub shed: u64,
+    /// Of `shed`: connections closed before their first full request head
+    /// to make room for a new one when a soft cap was full
+    /// ([`Limits::silent_grace`](crate::Limits::silent_grace)).
+    pub shed_silent: u64,
     /// Checkpoint denials and kills.
     pub denied: u64,
     /// Requests and connections ended by a serve-net deadline.
@@ -81,6 +86,7 @@ pub(crate) struct WorkerCounters {
     replied: AtomicU64,
     refused: AtomicU64,
     shed: AtomicU64,
+    shed_silent: AtomicU64,
     denied: AtomicU64,
     timed_out: AtomicU64,
     deferred: AtomicU64,
@@ -109,6 +115,8 @@ pub(crate) enum Count {
     Requests,
     Replied,
     Shed,
+    /// A silent connection shed to make room for a new one (D-131).
+    ShedSilent,
     Denied,
     TimedOut,
     Deferred,
@@ -148,6 +156,10 @@ impl Counters {
             Count::Requests => add(&w.requests, 1),
             Count::Replied => add(&w.replied, 1),
             Count::Shed => add(&w.shed, 1),
+            Count::ShedSilent => {
+                add(&w.shed, 1);
+                add(&w.shed_silent, 1);
+            }
             Count::Denied => add(&w.denied, 1),
             Count::TimedOut => add(&w.timed_out, 1),
             Count::Deferred => add(&w.deferred, 1),
@@ -174,6 +186,7 @@ impl Counters {
             s.replied += r(&w.replied);
             s.refused += r(&w.refused);
             s.shed += r(&w.shed);
+            s.shed_silent += r(&w.shed_silent);
             s.denied += r(&w.denied);
             s.timed_out += r(&w.timed_out);
             s.deferred += r(&w.deferred);

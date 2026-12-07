@@ -5,7 +5,6 @@
 //! returned step back. Soft connection caps are taken in the factory, so the
 //! busy refusal is written by the session before anything is read (D-013).
 
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -14,6 +13,8 @@ use net_io::{
     TimeoutKind,
 };
 
+pub(crate) use super::seat::Cap;
+use super::seat::{Quiet, Seat, SeatGuard};
 use super::{Conn, Io, Phase, Shared, Step, Tables, Timeout};
 use crate::client::{ClientInfo, IngressKind, Scheme};
 use crate::config::{EngineChoice, ProxyKind};
@@ -37,55 +38,6 @@ impl Waker for CompleterWaker {
     }
 }
 
-/// One soft cap: a limit and the connections holding a seat under it.
-#[derive(Debug)]
-pub(crate) struct Cap {
-    limit: AtomicU32,
-    open: AtomicU32,
-}
-
-impl Cap {
-    pub(crate) fn new(limit: Option<u32>) -> Arc<Cap> {
-        Arc::new(Cap {
-            limit: AtomicU32::new(limit.unwrap_or(u32::MAX)),
-            open: AtomicU32::new(0),
-        })
-    }
-
-    /// A new limit; connections over it stay, new ones are refused.
-    pub(crate) fn set_limit(&self, limit: Option<u32>) {
-        self.limit
-            .store(limit.unwrap_or(u32::MAX), Ordering::Release);
-    }
-
-    /// Takes a seat; `true` when the cap is now exceeded.
-    fn take(&self) -> bool {
-        self.open.fetch_add(1, Ordering::AcqRel) >= self.limit.load(Ordering::Acquire)
-    }
-
-    /// Takes a seat only if one is free.
-    fn try_take(&self) -> bool {
-        let limit = self.limit.load(Ordering::Acquire);
-        let mut open = self.open.load(Ordering::Acquire);
-        while open < limit {
-            match self.open.compare_exchange_weak(
-                open,
-                open + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => open = actual,
-            }
-        }
-        false
-    }
-
-    fn give_back(&self) {
-        self.open.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// The runtime state every session of one server shares, independent of the
 /// service and hook types.
 pub(crate) struct Runtime {
@@ -94,60 +46,31 @@ pub(crate) struct Runtime {
     wakers: Box<[OnceLock<Arc<dyn Waker>>]>,
     /// The blocking driver runs the server (see [`ServeSession::rearm`]).
     blocking: bool,
+    /// Connections that have not sent a full head yet, for shedding (D-131).
+    pub(crate) quiet: Quiet,
+    /// net-io's clock, when the server was given one.
+    clock: Option<Arc<dyn net_io::Clock>>,
 }
 
 impl Runtime {
-    pub(crate) fn new(global: Option<u32>, workers: u16, blocking: bool) -> Runtime {
+    pub(crate) fn new(
+        global: Option<u32>,
+        workers: u16,
+        blocking: bool,
+        clock: Option<Arc<dyn net_io::Clock>>,
+    ) -> Runtime {
         Runtime {
             global: Cap::new(global),
             wakers: (0..workers.max(1)).map(|_| OnceLock::new()).collect(),
             blocking,
+            quiet: Quiet::new(workers),
+            clock,
         }
     }
-}
 
-/// A connection's seat under the global, listener, and profile caps; given
-/// back on drop, so a panicking session cannot leak it.
-struct Seat {
-    caps: [Option<Arc<Cap>>; 3],
-}
-
-impl Seat {
-    fn take(
-        global: &Arc<Cap>,
-        dedicated: Option<&Arc<Cap>>,
-        listener: &Arc<Cap>,
-        profile: Option<&Arc<Cap>>,
-    ) -> (Seat, bool) {
-        // A profile's own seats first; they do not count against the others.
-        let mut over = false;
-        let pool = match dedicated {
-            Some(own) if own.try_take() => own,
-            _ => {
-                over = global.take();
-                global
-            }
-        };
-        over |= listener.take();
-        if let Some(c) = profile {
-            over |= c.take();
-        }
-        let seat = Seat {
-            caps: [
-                Some(Arc::clone(pool)),
-                Some(Arc::clone(listener)),
-                profile.cloned(),
-            ],
-        };
-        (seat, over)
-    }
-}
-
-impl Drop for Seat {
-    fn drop(&mut self) {
-        for c in self.caps.iter().flatten() {
-            c.give_back();
-        }
+    /// The time on net-io's clock.
+    fn now(&self) -> Instant {
+        self.clock.as_ref().map_or_else(Instant::now, |c| c.now())
     }
 }
 
@@ -266,7 +189,7 @@ pub(crate) struct ServeSession<F: Family, S: Service<F>, H: Hooks> {
     held: Option<Instant>,
     /// Given back in `on_close`, before the end is reported, so an observer
     /// that saw the end never meets a cap still counting this connection.
-    seat: Option<Seat>,
+    seat: Option<SeatGuard>,
 }
 
 impl<F: Family, S: Service<F>, H: Hooks> ServeSession<F, S, H> {
@@ -407,7 +330,9 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
     }
 
     fn on_close(&mut self, _info: &ConnectionInfo, reason: CloseReason) {
-        self.seat = None;
+        if self.seat.take().is_some_and(|s| s.0.release()) {
+            self.conn.shed_silent();
+        }
         self.conn.on_close(reason);
     }
 }
@@ -509,11 +434,34 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> Factory<F, S, H> {
         let profile = usize::from(runtime.profile.0);
         let profile_cap = tables.profile_caps.get(profile);
         let dedicated = tables.dedicated.get(profile).and_then(Option::as_ref);
-        let (seat, over_cap) = Seat::take(&self.rt.global, dedicated, &runtime.cap, profile_cap);
+        let grace = tables.profiles.compiled(runtime.profile).map_or_else(
+            || crate::config::Limits::new().silent_grace,
+            |c| c.limits.silent_grace,
+        );
+        let (seat, over) = Seat::take(
+            &self.rt.global,
+            dedicated,
+            &runtime.cap,
+            profile_cap,
+            info.id,
+            info.accepted_at,
+            grace,
+        );
+        // A full cap first makes room by shedding a connection that has
+        // not spoken (D-131); only when there is none is this one refused.
+        let over_cap = over.any() && !self.rt.quiet.shed_for(&seat, over, self.rt.now());
         if over_cap {
+            seat.settle();
             self.shared
                 .observer
                 .capacity_refused(&runtime.name, runtime.profile);
+        } else {
+            if over.any() {
+                self.shared
+                    .counters
+                    .count(info.worker.get(), Count::ShedSilent);
+            }
+            self.rt.quiet.register(info.worker.get(), &seat);
         }
         let proxy_facts = proxy_protocol.is_some().then(|| info.proxy.clone());
         let mut conn = Conn::with_tables(
@@ -533,6 +481,9 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> Factory<F, S, H> {
             conn.set_proxy_facts(facts);
         }
         conn.offload_through(Arc::clone(&self.shared) as Arc<dyn JobService<F>>);
+        if seat.is_quiet() {
+            conn.watch_seat(Arc::clone(&seat));
+        }
         Ok(ServeSession {
             conn: Box::new(conn),
             rt: Arc::clone(&self.rt),
@@ -541,7 +492,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> Factory<F, S, H> {
             resume: None,
             rearm: false,
             held: None,
-            seat: Some(seat),
+            seat: Some(SeatGuard(seat)),
         })
     }
 }

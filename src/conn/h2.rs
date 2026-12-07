@@ -276,6 +276,12 @@ mod imp {
             end_stream: bool,
         ) {
             let id = stream.value();
+            // Shed before its first stream (D-131): not processed, so the
+            // client may send it again on another connection.
+            if !self.speak() {
+                link.conn.reset(stream, ErrorCode::REFUSED_STREAM);
+                return;
+            }
             let now = io.now();
             let control = self.checkpoint();
             if control == ControlState::Stopping {

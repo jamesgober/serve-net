@@ -1790,6 +1790,7 @@ impl Limits {
     pub const fn max_deferred_per_worker(self, n: u32) -> Self;       // default 4,096
     pub const fn max_connections(self, n: u32) -> Self;               // soft cap, server-wide
     pub const fn hard_cap_headroom(self, n: u32) -> Self;             // default max_connections / 8, at least 16
+    pub const fn silent_grace(self, grace: Option<Duration>) -> Self; // 0.11.1: default Some(1 s); None never sheds; 10 ms to below head_timeout
     pub const fn linger(self, total: Duration, bytes: u32) -> Self;   // default 2 s, 64 KiB
     pub const fn engine_limits(self, limits: http_net::Limits) -> Self;   // feature http1
 }
@@ -1810,10 +1811,11 @@ serve-net's budgets: the request-level ones it enforces itself and the transport
 | `max_pending_output` | net-io's output budget: what a connection holds of a reply the client has not taken; the body itself is sent from where the service put it (0.8.0) | replies piling up (T-3, T-6) |
 | `max_deferred_per_worker` | net-io's completion queue | parked-request floods (T-26) |
 | `max_connections`, `hard_cap_headroom` | serve-net (soft cap, busy refusal) and net-io (hard cap, reset) | connection floods (T-5) |
+| `silent_grace` | serve-net: a full soft cap sheds the oldest connection that has not sent a full head and is past the grace (0.11.1) | silent connections holding a cap shut (T-5) |
 | `linger` | net-io's graceful linger | a reset destroying the last reply |
 | `engine_limits` | http-net (start line, header bytes and count, field line, trailers) | oversized heads |
 
-**Connection caps.** Three soft caps are checked in order when a connection opens: global (`Limits::max_connections`, default: the blocking pool less its headroom, or 8,750 on the reactor, under a hard cap of 10,000 or what the process's descriptors allow, with the soft cap lowered under it on a low limit), per listener (`ListenerSpec::max_connections`), and per profile (`Budget::max_connections`). The first that is full answers with the busy refusal (503, `Retry-After` with jitter, close) without reading the request. net-io's hard cap is set `hard_cap_headroom` above the global soft cap; beyond it net-io resets connections without involving serve-net, so a flood large enough to pass the headroom costs one reset per connection. Cost: two atomics per connection [est. 5-20 ns].
+**Connection caps.** Three soft caps are checked in order when a connection opens: global (`Limits::max_connections`, default: the blocking pool less its headroom, or 8,750 on the reactor, under a hard cap of 10,000 or what the process's descriptors allow, with the soft cap lowered under it on a low limit), per listener (`ListenerSpec::max_connections`), and per profile (`Budget::max_connections`). When one is full, the new connection first sheds the oldest connection under that cap that has not sent a full request head and was accepted more than `silent_grace` ago (0.11.1): that connection is closed (`EndReason::ShedSilent`, counted in `Stats::shed` and `Stats::shed_silent`) and the new one is served. A connection that sent a full head (a request in progress, a reply going out, a WebSocket, an HTTP/2 connection after its first stream, a keep-alive connection between requests) is never shed. Only when no connection qualifies does the first full cap answer with the busy refusal (503, `Retry-After` with jitter, close) without reading the request. net-io's hard cap is set `hard_cap_headroom` above the global soft cap; beyond it net-io resets connections without involving serve-net, so a flood large enough to pass the headroom costs one reset per connection. Cost: two atomics per connection [est. 5-20 ns]; with shedding (0.11.1), one allocation of 88 bytes and one uncontended lock at accept, one compare-and-swap at the first head, and, only when a cap is full, a scan of at most 64 entries per worker.
 
 P0, Tier 2, `0.3.0`.
 
@@ -2284,7 +2286,8 @@ pub struct Stats {
     pub requests: u64,
     pub replied: u64,
     pub refused: u64,               // every refusal serve-net wrote (timeouts, limits, malformed, ingress)
-    pub shed: u64,                  // busy refusals from admission and soft caps
+    pub shed: u64,                  // busy refusals from admission and soft caps, and silent connections shed
+    pub shed_silent: u64,           // 0.11.1: of shed, silent connections closed to make room (Limits::silent_grace)
     pub denied: u64,                // Checkpoint denials and kills
     pub timed_out: u64,
     pub deferred: u64,
@@ -2452,7 +2455,7 @@ pub enum EndReason {
     Transport(CloseReason),        // net-io decided: peer closed, idle, read or write timeout, slow peer, kill, ...
     HeadTimeout, RequestTimeout, ReplyTimeout,
     ClientClose, RequestLimit, MaxAge, Drained,
-    ProtocolError, IngressRefused, CapacityRefused, Shed, Denied, CheckpointKill,
+    ProtocolError, IngressRefused, CapacityRefused, ShedSilent, Shed, Denied, CheckpointKill,
     ServiceClosed, ServicePanic, ReplyDropped, NoEngine,
 }
 impl EndReason {
@@ -2475,6 +2478,7 @@ Every connection ends with exactly one reason, reported once to `Observer::conne
 | `ProtocolError` | the engine refused a malformed request | none; the client sent it |
 | `IngressRefused` | a forwarded header or FastCGI parameter was missing or malformed, or a peer was not on the list | the front end's configuration |
 | `CapacityRefused`, `Shed` | a soft cap or admission refused | raise the caps, add workers, or accept the shed |
+| `ShedSilent` | closed before its first full head, past `silent_grace`, to make room for a new connection at a full soft cap (0.11.1) | raise the caps; lower `silent_grace` to take silent connections back sooner, or set it to `None` |
 | `Denied`, `CheckpointKill` | `Checkpoint` denied or killed | the checkpoint's policy |
 | `ServiceClosed`, `ServicePanic`, `ReplyDropped` | the service returned `Close`, panicked, or dropped a token | the service |
 | `NoEngine` | ALPN chose a protocol with no engine | the profile's engines |

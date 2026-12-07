@@ -320,6 +320,10 @@ struct Inner {
     health: Arc<HealthState>,
     notifier: Arc<Notifier>,
     reloader: Reloader,
+    /// The handle the shedding list closes connections through; it holds
+    /// only a weak reference, so this keeps it for as long as the server
+    /// runs (D-131).
+    _shed_link: Arc<net_io::ServerHandle>,
 }
 
 impl Inner {
@@ -429,6 +433,8 @@ pub struct Bound {
 impl Bound {
     pub(crate) fn new(parts: Parts) -> Self {
         let handle = parts.server.handle();
+        let shed_link = Arc::new(handle.clone());
+        parts.reloader.rt.quiet.connect(&shed_link);
         let inner = Inner {
             server: Mutex::new(parts.server),
             handle,
@@ -438,6 +444,7 @@ impl Bound {
             health: parts.health,
             notifier: parts.notifier,
             reloader: parts.reloader,
+            _shed_link: shed_link,
         };
         let addrs = inner.local_addrs();
         Bound { inner, addrs }

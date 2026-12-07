@@ -511,6 +511,22 @@ fn limits(subject: Subject, l: &Limits, f: &mut Findings) {
             "use a request_timeout of at most 1 h (default 30 s)",
         );
     }
+    if let Some(grace) = l.silent_grace {
+        if grace < range::SILENT_MIN {
+            out(
+                f,
+                "silent_grace is below 10 ms",
+                "use a silent_grace of at least 10 ms (default 1 s), or None to never shed",
+            );
+        } else if grace >= l.head_timeout {
+            f.error(
+                RuleId::DeadlineOrder,
+                subject.clone(),
+                "silent_grace is not shorter than head_timeout",
+                "lower silent_grace below head_timeout, or set it to None to never shed",
+            );
+        }
+    }
     if l.request_timeout < l.head_timeout {
         f.error(
             RuleId::DeadlineOrder,
