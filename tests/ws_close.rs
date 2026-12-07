@@ -125,7 +125,12 @@ impl Client {
         };
         assert!(got.starts_with(b"HTTP/1.1 101"));
         let mut conn = Connection::client_with_seed([7; 32]);
-        let _ = conn.feed(&got[end..]);
+        let tail = &got[end..];
+        assert_eq!(
+            conn.feed(tail),
+            tail.len(),
+            "ws-net did not take the whole read"
+        );
         Client { s, conn }
     }
 
@@ -154,7 +159,13 @@ impl Client {
             }
             match self.s.read(&mut buf) {
                 Ok(n @ 1..) => {
-                    let _ = self.conn.feed(&buf[..n]);
+                    // A 16 KiB read fits ws-net's 64 KiB input buffer unless it
+                    // already holds 48 KiB: never silently drop what it left.
+                    assert_eq!(
+                        self.conn.feed(&buf[..n]),
+                        n,
+                        "ws-net did not take the whole read"
+                    );
                 }
                 _ => return None,
             }
