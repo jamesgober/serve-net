@@ -1646,7 +1646,7 @@ How a service behaves: `Quick` (microseconds, never blocks), `Io` (waits on some
 ### `DetachedHead`
 
 ```rust
-pub struct DetachedHead { /* pooled bytes and spans */ }
+pub struct DetachedHead { /* one copy of the head, and spans into it */ }
 impl DetachedHead {
     pub fn method(&self) -> Method;
     pub fn method_str(&self) -> &str;
@@ -1661,7 +1661,7 @@ impl DetachedHead {
 impl fmt::Debug for DetachedHead;   // credential values redacted
 ```
 
-An owned, `Send` copy of a request head with the same accessors, for work that outlives `call`. Made from pooled vectors (one copy of the head, typically under 1 KiB, about 20-60 ns [est.]) and returned to its worker's pool on drop. The head is always copied, never swapped with the connection buffer, because that buffer still holds pipelined input and the body window. P0, Tier 3, `0.3.0`.
+An owned, `Send` copy of a request head with the same accessors, for work that outlives `call`. One allocation and one copy of the head (typically under 1 KiB, about 20-60 ns [est.]), zeroed on drop on every profile, since a head may carry credentials (0.8.0). The head is always copied, never swapped with the connection buffer, because that buffer still holds pipelined input and the body window. P0, Tier 3, `0.3.0`.
 
 ### Upgrades: `UpgradeTarget`, `UpgradedConn`, WebSocket
 
@@ -2780,7 +2780,8 @@ assert_eq!(respond(&site, b"GET / HTTP/1.1\r\n\r\n").status, 400);
 | `ClientInfo` | yes | yes | at most 64 bytes [est.], `Copy` |
 | `Envelope` | yes | yes | about 96 bytes [est.] |
 | `HttpHead`, `HttpRequest` | yes | yes | a few references (borrowed views) |
-| `HttpReply`, `ReplyToken`, `DetachedHead` | yes | yes | pooled buffers |
+| `HttpReply`, `ReplyToken` | yes | yes | pooled buffers |
+| `DetachedHead` | yes | yes | one copy of the head, zeroed on drop |
 | `OutBuf` | yes | no (worker-local) | |
 | `Snapshot<T>` | yes (`T: Send + Sync`) | yes | |
 | `SnapshotReader<T>` | yes | no (one per worker) | |

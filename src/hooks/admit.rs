@@ -340,6 +340,74 @@ impl InFlightCap {
             }
         }
     }
+
+    /// `admit` for the worker with this index.
+    pub(crate) fn admit_at(&self, worker: u16, env: &Envelope) -> Result<Admitted, Shed> {
+        let Some(shard) = self.shards.get(usize::from(worker)) else {
+            // Not prepared: fail closed.
+            return Err(Shed {
+                retry_after: Some(self.base),
+                close: true,
+            });
+        };
+        // Single writer: this worker only.
+        let now = shard.in_flight.load(Ordering::Relaxed);
+        if now >= self.per_worker {
+            return Err(self.shed(shard));
+        }
+        let p = usize::from(env.profile().0);
+        let mut token = 0;
+        match self.caps.get(p).copied().unwrap_or(ProfileCap::None) {
+            ProfileCap::None => {}
+            ProfileCap::Shares => {
+                let share = self.shares[p * usize::from(self.workers) + usize::from(worker)];
+                let count = &shard.profiles[p];
+                let c = count.load(Ordering::Relaxed);
+                if c >= share {
+                    return Err(self.shed(shard));
+                }
+                count.store(c + 1, Ordering::Relaxed);
+                token |= COUNTED_SHARE;
+            }
+            ProfileCap::Shared(cap) => {
+                if !take_shared(&self.shared[p], cap) {
+                    return Err(self.shed(shard));
+                }
+                token |= COUNTED_SHARED;
+            }
+        }
+        match self.take_lane(shard, env.lane()) {
+            Some(bits) => token |= bits,
+            None => {
+                self.give_profile(shard, p, token);
+                return Err(self.shed(shard));
+            }
+        }
+        shard.in_flight.store(now + 1, Ordering::Relaxed);
+        Ok(Admitted { token })
+    }
+
+    /// `release` for the worker with this index.
+    pub(crate) fn release_at(&self, worker: u16, env: &Envelope, admitted: Admitted) {
+        let Some(shard) = self.shards.get(usize::from(worker)) else {
+            return;
+        };
+        let now = shard.in_flight.load(Ordering::Relaxed);
+        shard
+            .in_flight
+            .store(now.saturating_sub(1), Ordering::Relaxed);
+        self.give_profile(shard, usize::from(env.profile().0), admitted.token);
+        let (pool, rows) = self.slot_counters(shard);
+        if admitted.token & COUNTED_POOL != 0 {
+            self.give_slot(pool);
+        }
+        if admitted.token & COUNTED_ROW != 0 {
+            let row = usize::from((admitted.token >> ROW_SHIFT) as u8);
+            if let Some(counter) = rows.get(row) {
+                self.give_slot(counter);
+            }
+        }
+    }
 }
 
 /// Takes one of `limit` slots on a counter several workers share.
@@ -439,76 +507,6 @@ impl Admit for InFlightCap {
 
     fn release(&self, worker: WorkerId, env: &Envelope, admitted: Admitted) {
         self.release_at(worker.get(), env, admitted);
-    }
-}
-
-impl InFlightCap {
-    /// `admit` for the worker with this index.
-    pub(crate) fn admit_at(&self, worker: u16, env: &Envelope) -> Result<Admitted, Shed> {
-        let Some(shard) = self.shards.get(usize::from(worker)) else {
-            // Not prepared: fail closed.
-            return Err(Shed {
-                retry_after: Some(self.base),
-                close: true,
-            });
-        };
-        // Single writer: this worker only.
-        let now = shard.in_flight.load(Ordering::Relaxed);
-        if now >= self.per_worker {
-            return Err(self.shed(shard));
-        }
-        let p = usize::from(env.profile().0);
-        let mut token = 0;
-        match self.caps.get(p).copied().unwrap_or(ProfileCap::None) {
-            ProfileCap::None => {}
-            ProfileCap::Shares => {
-                let share = self.shares[p * usize::from(self.workers) + usize::from(worker)];
-                let count = &shard.profiles[p];
-                let c = count.load(Ordering::Relaxed);
-                if c >= share {
-                    return Err(self.shed(shard));
-                }
-                count.store(c + 1, Ordering::Relaxed);
-                token |= COUNTED_SHARE;
-            }
-            ProfileCap::Shared(cap) => {
-                if !take_shared(&self.shared[p], cap) {
-                    return Err(self.shed(shard));
-                }
-                token |= COUNTED_SHARED;
-            }
-        }
-        match self.take_lane(shard, env.lane()) {
-            Some(bits) => token |= bits,
-            None => {
-                self.give_profile(shard, p, token);
-                return Err(self.shed(shard));
-            }
-        }
-        shard.in_flight.store(now + 1, Ordering::Relaxed);
-        Ok(Admitted { token })
-    }
-
-    /// `release` for the worker with this index.
-    pub(crate) fn release_at(&self, worker: u16, env: &Envelope, admitted: Admitted) {
-        let Some(shard) = self.shards.get(usize::from(worker)) else {
-            return;
-        };
-        let now = shard.in_flight.load(Ordering::Relaxed);
-        shard
-            .in_flight
-            .store(now.saturating_sub(1), Ordering::Relaxed);
-        self.give_profile(shard, usize::from(env.profile().0), admitted.token);
-        let (pool, rows) = self.slot_counters(shard);
-        if admitted.token & COUNTED_POOL != 0 {
-            self.give_slot(pool);
-        }
-        if admitted.token & COUNTED_ROW != 0 {
-            let row = usize::from((admitted.token >> ROW_SHIFT) as u8);
-            if let Some(counter) = rows.get(row) {
-                self.give_slot(counter);
-            }
-        }
     }
 }
 
