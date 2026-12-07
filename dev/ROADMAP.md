@@ -191,7 +191,8 @@ net-io 0.8 and ws-net 0.10, both re-exported, so a minor version; the beta moves
 
 ## v0.11.x - Patches
 - [x] 0.11.1 (2026-12-07): a full soft cap sheds the oldest connection that has not sent a full request head and is past `Limits::silent_grace` (1 s by default) instead of refusing the new one; counted in `Stats::shed` and `Stats::shed_silent`, ended as `EndReason::ShedSilent` (D-131). `tests/loopback.rs`, `tests/websocket.rs`. T-32's test kept connections that filled the default cap; it keeps a quarter now, and a seat comes back before the connection's end is reported (D-130).
-- [ ] 0.11.2: a streamed request body (`BodyPolicy::Stream`) over HTTP/2, which answered 501: the same calls as over HTTP/1.1, one per read's worth of DATA and one empty last piece; the window held until the service has the bytes; an early answer resets the stream with `NO_ERROR` (D-132). `tests/h2_upload.rs`. An HTTP/2 buffered body is wiped when it grows.
+- [x] 0.11.2 (2026-12-07): a streamed request body (`BodyPolicy::Stream`) over HTTP/2, which answered 501: the same calls as over HTTP/1.1, one per read's worth of DATA and one empty last piece; the window held until the service has the bytes; an early answer resets the stream with `NO_ERROR` (D-132). `tests/h2_upload.rs`. An HTTP/2 buffered body is wiped when it grows.
+- [ ] 0.11.3: HTTP/2 replies in priority order (RFC 9218): urgency, then non-incremental in stream order, then incremental taking turns; a `PRIORITY_UPDATE` reorders replies in flight, and the reply's own `priority` field outranks the client's (D-133). `tests/h2_priority.rs`.
 
 ## v0.12.0 - Beta
 Exit: a production site served for two weeks without a serve-net defect; no API change needed by the first real wrapper that is not already made; no API change across two beta releases; every document complete.
@@ -212,7 +213,7 @@ h2-net reached 0.3, so HTTP/2 comes before 1.0 as a minor version.
 - [x] A streamed request body over HTTP/2 (0.11.2, D-132).
 - [ ] h2-net counts a `WINDOW_UPDATE` for a stream that just closed against its control-frame budget. RFC 9113 lets a client send one after the stream ended, and a client that gives window back for every DATA frame on many streams at once was ended with `ENHANCE_YOUR_CALM` when the streams finished (found by `tests/stream_memory.rs` before its client batched as browsers and nghttp2 do). The fix belongs in h2-net (exempt updates for recently closed streams, which it already remembers for resets); it waits for the next h2-net release because clients in use batch their updates and none has been seen to trip it.
 - [x] Prior-knowledge cleartext HTTP/2 behind a trusted proxy: `EngineChoice::Http1OrH2ByPreface`, refused elsewhere by validation (D-121).
-- [ ] Priority signals (RFC 9218) used by the order replies are written in.
+- [x] Priority signals (RFC 9218) used by the order replies are written in (0.11.3, D-133).
 - [ ] WebSocket over HTTP/2 (RFC 8441).
 
 ## v0.12.x - Pre-1.0 polish (before any 1.0 release candidate)

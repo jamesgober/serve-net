@@ -13,6 +13,23 @@
 
 ---
 
+## [0.11.3] - 2026-12-07
+
+### Added
+
+- HTTP/2 replies are sent in priority order (RFC 9218). A request's
+  `priority` field, or a later `PRIORITY_UPDATE`, decides which reply
+  gets the connection first: the most urgent first, then replies that are
+  only useful whole one at a time, then incremental ones taking turns. A
+  `priority` field the service sets on its reply outranks the client's.
+  Without signals, the order is stream order, as before.
+
+### Changed
+
+- A server that cannot start because the system is out of sockets or
+  socket buffers now says so in its error message, and what to change: a
+  smaller blocking pool, fewer servers at once, or the reactor.
+
 ## [0.11.2] - 2026-12-07
 
 ### Added

@@ -384,7 +384,15 @@ impl fmt::Display for ServeError {
             ServeError::Bind { listener, source } => {
                 write!(f, "listener `{listener}` could not be bound: {source}")
             }
-            ServeError::Start(source) => write!(f, "the server could not start: {source}"),
+            ServeError::Start(source) => {
+                write!(f, "the server could not start: {source}")?;
+                if out_of_sockets(source) {
+                    f.write_str(
+                        "; the system is out of sockets or socket buffers: each blocking                          worker holds one from the start (on Windows, a loopback wake                          socket), so a smaller pool (`Workers::blocking`), fewer servers                          at once, or the reactor needs fewer",
+                    )?;
+                }
+                Ok(())
+            }
             ServeError::Inherited { listener, reason } => {
                 write!(f, "listener `{listener}`: {reason}")
             }
@@ -404,6 +412,26 @@ impl fmt::Display for ServeError {
                 )
             }
         }
+    }
+}
+
+/// Whether a start failed because the system ran out of sockets or socket
+/// buffers: `WSAENOBUFS` and `WSAEMFILE` on Windows, `ENOBUFS`, `EMFILE`,
+/// and `ENFILE` elsewhere.
+fn out_of_sockets(e: &net_io::NetError) -> bool {
+    let net_io::NetError::DriverSetup { source, .. } = e else {
+        return false;
+    };
+    let Some(code) = source.raw_os_error() else {
+        return false;
+    };
+    if cfg!(windows) {
+        matches!(code, 10055 | 10024)
+    } else {
+        // ENFILE and EMFILE are 23 and 24 everywhere; ENOBUFS is 105 on
+        // Linux and 55 on macOS and the BSDs.
+        let enobufs = if cfg!(target_os = "linux") { 105 } else { 55 };
+        code == 23 || code == 24 || code == enobufs
     }
 }
 
@@ -534,6 +562,30 @@ mod tests {
 
     fn err(rule: RuleId, subject: Subject) -> ConfigError {
         ConfigError::new(rule, subject, "m", "h")
+    }
+
+    #[test]
+    fn test_start_out_of_sockets_says_so() {
+        let code = if cfg!(windows) {
+            10055
+        } else if cfg!(target_os = "linux") {
+            105
+        } else {
+            55
+        };
+        let start = |code| {
+            ServeError::Start(net_io::NetError::DriverSetup {
+                driver: net_io::DriverKind::Blocking,
+                source: std::io::Error::from_raw_os_error(code),
+            })
+            .to_string()
+        };
+        let text = start(code);
+        assert!(text.contains("out of sockets or socket buffers"), "{text}");
+        assert!(text.contains("Workers::blocking"), "{text}");
+        // Another cause gets no hint.
+        let other = start(5);
+        assert!(!other.contains("out of sockets"), "{other}");
     }
 
     #[test]

@@ -20,6 +20,9 @@ pub struct Workers {
 /// The blocking pool's default thread count.
 pub(crate) const BLOCKING_DEFAULT: u16 = 256;
 
+/// `Auto`'s pool in the CI run of the suite on the blocking driver.
+const BLOCKING_TEST_DEFAULT: u16 = 64;
+
 /// The connections a reactor's default cap holds, descriptors allowing.
 pub(crate) const REACTOR_CONNECTIONS: u32 = 10_000;
 
@@ -85,9 +88,19 @@ impl Workers {
         })
     }
 
-    /// The thread count the blocking pool runs with.
+    /// The thread count the blocking pool runs with. The CI run of the
+    /// whole suite on the blocking pool (`serve_net_blocking_tests`) gives
+    /// `Auto` 64: every blocking worker holds a thread and, on Windows, a
+    /// loopback wake socket from the start, and 256 of each per test server,
+    /// four tests at a time, ran a small runner out of socket buffers
+    /// (WSAENOBUFS at start, D-134). Tests that need a pool size set it.
     pub(crate) fn blocking_threads(&self) -> u16 {
-        self.count.unwrap_or(BLOCKING_DEFAULT)
+        let default = if cfg!(serve_net_blocking_tests) && self.kind == DriverKind::Auto {
+            BLOCKING_TEST_DEFAULT
+        } else {
+            BLOCKING_DEFAULT
+        };
+        self.count.unwrap_or(default)
     }
 }
 

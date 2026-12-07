@@ -100,6 +100,19 @@ impl H2c {
         self.head(stream, method, path, true);
     }
 
+    /// A request without a body and with a `priority` field (RFC 9218).
+    pub fn request_priority(&mut self, stream: u32, path: &str, priority: &str) {
+        self.head_with(stream, "GET", path, true, &[("priority", priority)]);
+    }
+
+    /// A `PRIORITY_UPDATE` for `stream` (RFC 9218 section 7).
+    pub fn priority_update(&mut self, stream: u32, priority: &str) {
+        self.frame(&Frame::PriorityUpdate {
+            prioritized: StreamId::new(stream).unwrap(),
+            field: priority.as_bytes(),
+        });
+    }
+
     /// A request whose body follows in [`data`](Self::data).
     pub fn open(&mut self, stream: u32, method: &str, path: &str) {
         self.head(stream, method, path, false);
@@ -116,7 +129,18 @@ impl H2c {
     }
 
     fn head(&mut self, stream: u32, method: &str, path: &str, end_stream: bool) {
-        let fields = [
+        self.head_with(stream, method, path, end_stream, &[]);
+    }
+
+    fn head_with(
+        &mut self,
+        stream: u32,
+        method: &str,
+        path: &str,
+        end_stream: bool,
+        extra: &[(&str, &str)],
+    ) {
+        let mut fields = vec![
             HeaderField::new(b":method", method.as_bytes()),
             HeaderField::new(b":scheme", b"http"),
             HeaderField::new(b":authority", b"example.test"),
@@ -124,6 +148,9 @@ impl H2c {
             // The listener is behind a trusted proxy, which names the client.
             HeaderField::new(b"x-forwarded-for", b"203.0.113.9"),
         ];
+        for (n, v) in extra {
+            fields.push(HeaderField::new(n.as_bytes(), v.as_bytes()));
+        }
         let mut block = Vec::new();
         self.enc.encode(fields, &mut block);
         self.frame(&Frame::Headers {
