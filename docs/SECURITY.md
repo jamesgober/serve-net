@@ -37,10 +37,11 @@ its test, and its cost) and the build-time validation rules (V-1 to V-26) are in
   (`wipe_buffers`, on by default), WebSocket buffers held by ws-net included (since 0.8.0). Since
   0.8.0 a buffer that grows zeroes the block it leaves (the request body, the reply head, WebSocket
   messages), a deferred reply that is replaced, never sent, or dropped with its token is zeroed, and an
-  offloaded request's body and a `DetachedHead` are zeroed when dropped on every profile. What is not
-  covered: the reply data a service builds (`HttpReply` grows its own buffers, reused across requests),
-  the head an offload job copies (http-net's `OwnedRequestHead`, which has no way to zero it), and
-  memory the allocator or the kernel copied.
+  offloaded request's body and a `DetachedHead` are zeroed when dropped on every profile. Since 0.11.5
+  the head an offload job copies is zeroed when the job drops it, on every profile, and on a wiping
+  profile the reply data a service builds (`HttpReply`'s field values and body) zeroes the block it
+  leaves when it grows, and a body set again zeroes the one it replaces. What is not covered: memory the
+  allocator or the kernel copied.
 - **WebSocket upgrades are same-origin.** A page on another site is answered 403 before the 101
   (`WebSocketTarget::origins`, since 0.8.0), so a browser's cookies cannot carry another site's page
   into the service (cross-site WebSocket hijacking).

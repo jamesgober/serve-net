@@ -49,6 +49,9 @@ impl Notify for NoNotify {}
 pub(crate) trait ServerEvents: Send + Sync {
     fn drain_started(&self, open_connections: u32);
     fn drain_finished(&self, report: &DrainReport);
+    /// A reload has passed every check and is about to publish `profiles`:
+    /// admission takes the new budgets first (`Admit::reload`).
+    fn profiles_changing(&self, profiles: &crate::config::ProfileTable);
     fn reloaded(&self, summary: &ReloadSummary);
     fn reload_refused(&self, errors: &ConfigErrors);
     fn notify_failed(&self, error: &io::Error);
@@ -134,6 +137,11 @@ impl Notifier {
     /// A reload is about to swap the tables.
     pub(crate) fn reloading(&self, monotonic_usec: u64) {
         self.call(|n| n.reloading(monotonic_usec));
+    }
+
+    /// A reload is about to publish a new profile table.
+    pub(crate) fn profiles_changing(&self, profiles: &crate::config::ProfileTable) {
+        self.events.profiles_changing(profiles);
     }
 
     /// A reload applied: the service is ready again.

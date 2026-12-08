@@ -125,7 +125,7 @@ serve-net handles no signals: map `SIGTERM` to `DrainHandle::drain` (and, for `T
 
 Build a `ServerConfig` from your configuration and call `Running::reload`. It is all or nothing: validation runs first, added listeners bind before anything is published, and a failure leaves the server as it was. Connections see new limits and ingress at their next request head; work in flight keeps what it started with. Removed listeners close their doors and drain.
 
-PROXY trust and TLS are fixed when a listener is bound (`RuleId::ReloadListener`): add the listener under a new name and remove the old one. `InFlightCap` budgets keep their start-up values until a restart.
+PROXY trust and TLS are fixed when a listener is bound (`RuleId::ReloadListener`): add the listener under a new name and remove the old one. A changed `max_in_flight` applies from the next request (since 0.11.5); requests already admitted keep their slots.
 
 ## Restarting without dropping a connection
 
