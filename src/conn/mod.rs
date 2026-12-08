@@ -645,11 +645,6 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         self.end = Some(EndReason::ShedSilent);
     }
 
-    /// The connection is past `on_open`: a drain can no longer take it for idle.
-    pub(crate) fn count_opened(&self, worker: WorkerId) {
-        self.shared.counters.count(worker.get(), Count::Opened);
-    }
-
     /// Bytes arrived; returns how many were consumed and what to do next.
     pub(crate) fn on_data<I: Io>(&mut self, io: &mut I, input: &[u8]) -> (usize, Step) {
         match self.state {

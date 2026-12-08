@@ -300,11 +300,8 @@ pub(crate) struct Parts {
     pub(crate) reloader: Reloader,
 }
 
-/// How often `settle_accepts` looks, how many quiet looks end it, and the most
-/// it waits: about 3 ms per drain, none on a request.
-const ACCEPT_SETTLE_TICK: Duration = Duration::from_millis(1);
-const ACCEPT_SETTLE_QUIET: u32 = 3;
-const ACCEPT_SETTLE_MAX: Duration = Duration::from_millis(50);
+/// How often a drain looks whether an accept thread started it.
+const DRAIN_START_TICK: Duration = Duration::from_millis(1);
 /// The longest a drain waits for an accept thread to start it.
 const DRAIN_START_MAX: Duration = Duration::from_millis(100);
 
@@ -368,25 +365,6 @@ impl Inner {
             .collect()
     }
 
-    /// Closes the door and waits until accepting has gone quiet and every
-    /// accepted connection reached `on_open`. An accept thread ends its batch
-    /// after the door closes, so a drain that starts first can count nothing
-    /// open and finish, and until `on_open` net-io takes a connection for
-    /// idle: either way the connection is reset with its request unread.
-    fn settle_accepts(&self) {
-        self.handle.close_door();
-        let give_up = Instant::now() + ACCEPT_SETTLE_MAX;
-        let mut last = self.handle.stats().accepted;
-        let mut quiet = 0;
-        while quiet < ACCEPT_SETTLE_QUIET && Instant::now() < give_up {
-            std::thread::sleep(ACCEPT_SETTLE_TICK);
-            let accepted = self.handle.stats().accepted;
-            let settled = accepted == last && self.counters.opened() >= accepted;
-            quiet = if settled { quiet + 1 } else { 0 };
-            last = accepted;
-        }
-    }
-
     /// Waits for net-io's accept thread to start the drain from the control
     /// line: it does so between batches, so nothing it accepted is left behind.
     /// A server whose accept threads all failed has nobody to start it, so
@@ -395,7 +373,7 @@ impl Inner {
         self.handle.wake_all();
         let give_up = Instant::now() + DRAIN_START_MAX;
         while !self.notifier.is_drain_started() && Instant::now() < give_up {
-            std::thread::sleep(ACCEPT_SETTLE_TICK);
+            std::thread::sleep(DRAIN_START_TICK);
         }
     }
 
@@ -548,7 +526,11 @@ impl Running {
         inner.notifier.drain_deadline(deadline);
         let started = Instant::now();
         let deadline = started + deadline;
-        inner.settle_accepts();
+        // net-io's `close_door` returns once no accept is under way (0.8.1),
+        // and its drain keeps a just-accepted connection that has sent
+        // nothing yet for `first_request_grace` (0.8): nothing accepted
+        // before this line is reset with its request unread (D-142).
+        inner.handle.close_door();
         // Replies in flight read the line live and carry the close signal.
         inner.switch.request(deadline);
         // Upgraded connections are woken to say goodbye (a WebSocket's

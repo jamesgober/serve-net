@@ -223,7 +223,6 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
             held: &mut self.held,
         };
         let s = self.conn.on_open(&mut io, self.over_cap);
-        self.conn.count_opened(self.worker);
         handed(s, cx, &mut self.resume)
     }
 
@@ -377,12 +376,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::SessionFactory for Fa
     type Session = ServeSession<F, S, H>;
 
     fn open(&self, info: &ConnectionInfo) -> Result<Self::Session, RefusalCause> {
-        let session = self.session(info);
-        if session.is_err() {
-            let worker = info.worker.get();
-            self.shared.counters.count(worker, Count::Opened);
-        }
-        session
+        self.session(info)
     }
 }
 
