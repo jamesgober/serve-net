@@ -17,6 +17,15 @@
   longer waits up to 50 ms for accepting to go quiet: net-io 0.8 closes the
   door only once no accept is under way, and its drain gives a just-accepted
   connection up to a second (`first_request_grace`) to send its first request.
+- The trusted `X-Forwarded-For` and `Forwarded` walk is about a third
+  faster: 41 ns for three entries, down from 61 ns. IPv4 entries are read
+  straight from their bytes, with exactly the rules of the standard parser,
+  and a field with one line skips the 32-line array. Every limit and refusal
+  is the same.
+- The `Budget::dedicated_workers` documentation says what it keeps on the
+  reactor: a connection seat, with worker threads shared. A profile that
+  needs threads of its own is served on a listener with
+  `ListenerSpec::workers`.
 
 ---
 

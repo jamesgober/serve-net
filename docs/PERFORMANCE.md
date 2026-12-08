@@ -56,7 +56,7 @@ machine does not have; it is in the v0.11.x performance pass (`dev/ROADMAP.md`).
 |---|---|---|
 | Control checkpoint, nothing changed (P-8, NFR-11) | at most 2 ns | 0.32 ns |
 | Snapshot reader, nothing changed | | 0.30 ns |
-| Trusted walk, 3-entry `X-Forwarded-For` (P-9) | at most 100 ns [est.] | 137 ns (`keep_alive_get_xff_3_entries` 399 ns less `keep_alive_get_xff_header_direct` 262 ns). Not met; in the v0.9.x register |
+| Trusted walk, 3-entry `X-Forwarded-For` (P-9) | at most 100 ns [est.] | 41 ns for the walk alone over a parsed head, in a loop (61 ns in 0.11.5; `test_walk_cost_on_a_parsed_head`, run by hand). As the difference of two request benchmarks (`keep_alive_get_xff_3_entries` less `keep_alive_get_xff_header_direct`), about 85 ns in four interleaved rounds, where the same rounds gave the 0.11.5 walk about 115 ns. That difference moves by 30 ns or more between rounds on this machine. With the walk replaced by a fixed answer the two benchmarks are level, so all of it is the walk, which costs more inside a request than in a loop that keeps its branches and data hot. One entry (`keep_alive_get_xff_1_entry`) is about 25 ns cheaper than three, and a peer the listener does not trust (`keep_alive_get_xff_untrusted_peer`) costs nothing measurable. Met |
 | `InFlightCap` take and release (NFR-12) | at most 5 ns | within noise of the request without a cap |
 | Feeding the engine from net-io's buffer (idea I-3) | 10-30 ns per KiB [est.] | 1.7 ns for an 80-byte head, 26 ns for 4 KiB (about 6.5 ns per KiB) |
 

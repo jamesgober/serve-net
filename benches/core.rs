@@ -1,5 +1,6 @@
 //! Hot-path benchmarks (dev/PLAN.md section 10): the keep-alive request path
-//! with and without the forwarded walk, with `InFlightCap` profile caps, a
+//! with and without the forwarded walk (three entries, one, and an untrusted
+//! peer), with `InFlightCap` profile caps, a
 //! copied reply with and without wiping, the snapshot reader, and the control check. Run with `cargo bench`; a regression over 5% against the stored
 //! baseline blocks a change.
 
@@ -16,6 +17,8 @@ const GET: &[u8] =
     b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nUser-Agent: bench\r\nAccept: */*\r\n\r\n";
 const GET_XFF: &[u8] =
     b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 198.51.100.7, 203.0.113.9, 127.0.0.1\r\nAccept: */*\r\n\r\n";
+const GET_XFF_1: &[u8] =
+    b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 203.0.113.9\r\nAccept: */*\r\n\r\n";
 
 fn site() -> impl serve_net::HttpService {
     serve_net::handler(|_req, reply| {
@@ -52,8 +55,25 @@ fn request_path(c: &mut Criterion) {
             behind.send_into(black_box(GET_XFF), &mut out);
         });
     });
+    // One proxy in front, the usual deployment: one entry, the client.
+    group.bench_function("keep_alive_get_xff_1_entry", |b| {
+        b.iter(|| {
+            out.clear();
+            behind.send_into(black_box(GET_XFF_1), &mut out);
+        });
+    });
+    // A listener behind a proxy, reached by a peer it does not trust: the
+    // header is ignored, and the cost is one trust check.
+    let elsewhere = ProxySource::forwarded_for(TrustedProxies::parse("10.0.0.0/8").unwrap());
+    let mut untrusted = TestConnection::behind(site(), elsewhere, forever.clone());
+    group.bench_function("keep_alive_get_xff_untrusted_peer", |b| {
+        b.iter(|| {
+            out.clear();
+            untrusted.send_into(black_box(GET_XFF), &mut out);
+        });
+    });
     assert!(
-        conn.is_open() && behind.is_open(),
+        conn.is_open() && behind.is_open() && untrusted.is_open(),
         "a benchmark connection closed"
     );
     // InFlightCap: a profile cap of at least 4 per worker is split into exact
