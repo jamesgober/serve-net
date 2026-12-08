@@ -365,6 +365,9 @@ impl Reloader {
             .collect();
         let shared = shared_seats(soft, &table);
         let profile_count = u16::try_from(table.len()).unwrap_or(u16::MAX);
+        // Nothing fails from here on: admission takes the new budgets before
+        // any connection can see the table they belong to.
+        self.notifier.profiles_changing(&table);
         self.tables.publish(Tables {
             profiles: table,
             listeners: listeners_table,

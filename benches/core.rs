@@ -1,6 +1,6 @@
 //! Hot-path benchmarks (dev/PLAN.md section 10): the keep-alive request path
-//! with and without the forwarded walk, with `InFlightCap` profile caps, the
-//! snapshot reader, and the control check. Run with `cargo bench`; a regression over 5% against the stored
+//! with and without the forwarded walk, with `InFlightCap` profile caps, a
+//! copied reply with and without wiping, the snapshot reader, and the control check. Run with `cargo bench`; a regression over 5% against the stored
 //! baseline blocks a change.
 
 use std::hint::black_box;
@@ -76,6 +76,34 @@ fn request_path(c: &mut Criterion) {
     });
     assert!(
         shares.is_open() && shared.is_open(),
+        "a benchmark connection closed"
+    );
+    // A copied body and a field value, on a profile that wipes and one that
+    // does not: the cost of zeroing the reply data (D-111, D-140).
+    let copied = || {
+        serve_net::handler(|_req, reply| {
+            reply
+                .status(200)
+                .header("set-cookie", "sid=0123456789abcdef; HttpOnly")
+                .body(b"hello world, copied into the reply");
+        })
+    };
+    let mut plain = TestConnection::with_profile(copied(), forever.clone());
+    group.bench_function("keep_alive_get_copied_body", |b| {
+        b.iter(|| {
+            out.clear();
+            plain.send_into(black_box(GET), &mut out);
+        });
+    });
+    let mut wiping = TestConnection::with_profile(copied(), forever.clone().wipe_buffers(true));
+    group.bench_function("keep_alive_get_copied_body_wiping", |b| {
+        b.iter(|| {
+            out.clear();
+            wiping.send_into(black_box(GET), &mut out);
+        });
+    });
+    assert!(
+        plain.is_open() && wiping.is_open(),
         "a benchmark connection closed"
     );
     group.finish();

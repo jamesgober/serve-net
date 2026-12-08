@@ -120,6 +120,41 @@ fn loom_in_flight_shared_cap_is_exact() {
 }
 
 #[test]
+fn loom_in_flight_reload_races_an_admission() {
+    // A reload moves a profile from a shared cap of 1 to per-worker shares
+    // of 8 while a worker admits and releases: the request gives back to the
+    // counter it took from, whichever cap it saw, and nothing stays counted.
+    loom::model(|| {
+        let table = |cap| {
+            ProfileTable::compile(
+                &[Profile::new(ProfileId(0)).budget(Budget::new().max_in_flight(cap))],
+                Limits::new(),
+                KeepAlive::new(),
+            )
+        };
+        let mut cap = InFlightCap::new();
+        cap.prepare(2, &table(1));
+        let cap = Arc::new(cap);
+        let next = table(16);
+        let reloader = {
+            let cap = Arc::clone(&cap);
+            thread::spawn(move || cap.reload(&next))
+        };
+        let env = crate::envelope::tests::sample();
+        let a = cap.admit_at(0, &env).expect("a free slot under either cap");
+        cap.release_at(0, &env, a);
+        reloader.join().unwrap();
+        // Under the new shares worker 0 takes exactly its 8.
+        let held: Vec<_> = (0..8).map(|_| cap.admit_at(0, &env).unwrap()).collect();
+        assert!(cap.admit_at(0, &env).is_err(), "the share is exact");
+        for a in held {
+            cap.release_at(0, &env, a);
+        }
+        assert!(cap.admit_at(0, &env).is_ok(), "nothing stayed counted");
+    });
+}
+
+#[test]
 fn loom_two_drains_the_shorter_deadline_wins() {
     // `Running::drain` and a `DrainHandle` on another thread at once: the
     // shorter deadline stands, whichever order they land in.

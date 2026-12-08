@@ -441,3 +441,58 @@ fn test_reload_limits_reach_a_streamed_body_on_an_open_connection() {
     assert!(after.starts_with("HTTP/1.1 413"), "{after}");
     let _ = server.drain(Duration::from_secs(2));
 }
+
+/// A reload's new `max_in_flight` is taken by `InFlightCap` for the next
+/// request; requests already admitted keep their slots.
+#[test]
+fn test_reload_in_flight_budget_applies_to_the_next_request() {
+    use serve_net::{Budget, Profile, ProfileId, ReplyToken};
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    const SLOW: &[u8] = b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n";
+    let held: Arc<Mutex<Vec<ReplyToken>>> = Arc::default();
+    let parked = Arc::clone(&held);
+    let a = free_addr();
+    let budget = |n| {
+        let mut c = config(vec![ListenerSpec::tcp("one", a)]);
+        c.profiles = vec![Profile::new(ProfileId(0)).budget(Budget::new().max_in_flight(n))];
+        c
+    };
+    let server = Server::builder()
+        .config(budget(1))
+        .serve(serve_net::handler(move |req, reply| {
+            reply.text(200, "ok");
+            if req.path() == "/slow" {
+                parked.lock().unwrap().push(reply.defer());
+            }
+        }))
+        .unwrap();
+    let parked_count = |n: usize| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while held.lock().unwrap().len() < n {
+            assert!(Instant::now() < until, "a slow request was not parked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    let mut first = connect(a);
+    first.write_all(SLOW).unwrap();
+    parked_count(1);
+    assert!(exchange(&mut connect(a), GET).starts_with("HTTP/1.1 503"));
+
+    server.reload(budget(2)).unwrap();
+    let mut second = connect(a);
+    second.write_all(SLOW).unwrap();
+    parked_count(2);
+    assert!(exchange(&mut connect(a), GET).starts_with("HTTP/1.1 503"));
+
+    for token in held.lock().unwrap().drain(..) {
+        assert!(token.complete().is_ok());
+    }
+    for stream in [&mut first, &mut second] {
+        assert!(exchange(stream, b"").starts_with("HTTP/1.1 200"));
+    }
+    assert!(exchange(&mut connect(a), GET).starts_with("HTTP/1.1 200"));
+    let _ = server.drain(Duration::from_secs(2));
+}

@@ -28,6 +28,15 @@ pub trait Admit: Send + Sync + 'static {
     fn prepare(&mut self, workers: u16, profiles: &ProfileTable) {
         let _ = (workers, profiles);
     }
+    /// Runs on every reload that applies, with the new profile table, before
+    /// connections can see it, on the reloading thread while workers go on
+    /// admitting: state it changes must be atomics sized in `prepare`. A
+    /// request admitted before keeps what it took, so `release` must give back
+    /// what its `Admitted` says, not what the new table would have taken. The
+    /// default keeps the start-up values.
+    fn reload(&self, profiles: &ProfileTable) {
+        let _ = profiles;
+    }
     /// The share of capacity kept for lanes, in percent; `build` refuses a
     /// value above 100 (rule `ReserveOverflow`).
     fn reserved_percent(&self) -> u32 {
@@ -61,7 +70,7 @@ pub struct Shed {
 #[derive(Debug)]
 struct WorkerShard {
     in_flight: AtomicU32,
-    /// Per-profile counts for profiles with per-worker shares.
+    /// Per-profile counts for profiles with per-worker shares, by id.
     profiles: Box<[AtomicU32]>,
     /// Slots in use per reserve row, under [`ReserveScope::Worker`].
     lanes: Box<[AtomicU32]>,
@@ -70,15 +79,33 @@ struct WorkerShard {
     jitter: AtomicU64,
 }
 
-/// How one profile's cap is enforced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProfileCap {
-    /// No cap of its own.
-    None,
-    /// Per-worker shares: `share[worker]` requests on that worker.
-    Shares,
-    /// One shared counter (small caps, where shares would be unfair).
-    Shared(u32),
+/// How one profile's cap is enforced, packed in one word so a reload can
+/// replace it while workers read it: the kind in the top bits, then for
+/// [`CAP_SHARES`] the floor share (low 32 bits) and the number of workers that
+/// take one more (the next 16), and for [`CAP_SHARED`] the cap.
+const CAP_KIND_SHIFT: u32 = 62;
+/// No cap of its own.
+const CAP_NONE: u64 = 0;
+/// Per-worker shares: `floor`, plus one on the first `rest` workers.
+const CAP_SHARES: u64 = 1;
+/// One shared counter (small caps, where shares would be unfair).
+const CAP_SHARED: u64 = 2;
+/// Profile ids are a `u8`: every table fits.
+const MAX_PROFILES: usize = 256;
+
+/// The packed cap of one profile on `workers` workers.
+fn cap_word(max_in_flight: Option<u32>, workers: u16) -> u64 {
+    match max_in_flight {
+        None => CAP_NONE << CAP_KIND_SHIFT,
+        Some(cap) if u64::from(cap) >= 4 * u64::from(workers) => {
+            // Exact shares: the floor, and the remainder spread over the
+            // first workers.
+            let floor = cap / u32::from(workers);
+            let rest = cap % u32::from(workers);
+            (CAP_SHARES << CAP_KIND_SHIFT) | (u64::from(rest) << 32) | u64::from(floor)
+        }
+        Some(cap) => (CAP_SHARED << CAP_KIND_SHIFT) | u64::from(cap),
+    }
 }
 
 /// Where lane reserves are counted.
@@ -137,9 +164,9 @@ pub struct InFlightCap {
     per_worker: u32,
     base: Duration,
     shards: Box<[WorkerShard]>,
-    caps: Box<[ProfileCap]>,
-    /// `shares[profile * workers + worker]`.
-    shares: Box<[u32]>,
+    /// Per profile id, packed by [`cap_word`]; replaced by a reload.
+    caps: Box<[AtomicU64]>,
+    /// Per profile id, the counter of a [`CAP_SHARED`] cap.
     shared: Box<[AtomicU32]>,
     workers: u16,
     /// As asked; `prepare` turns it into the rows below.
@@ -178,7 +205,6 @@ impl InFlightCap {
             base: Duration::from_secs(1),
             shards: Box::new([]),
             caps: Box::new([]),
-            shares: Box::new([]),
             shared: Box::new([]),
             workers: 0,
             reserves: Vec::new(),
@@ -357,10 +383,13 @@ impl InFlightCap {
         }
         let p = usize::from(env.profile().0);
         let mut token = 0;
-        match self.caps.get(p).copied().unwrap_or(ProfileCap::None) {
-            ProfileCap::None => {}
-            ProfileCap::Shares => {
-                let share = self.shares[p * usize::from(self.workers) + usize::from(worker)];
+        // One relaxed load: a reload's new cap is seen by the next admission.
+        let word = self.caps.get(p).map_or(0, |c| c.load(Ordering::Relaxed));
+        match word >> CAP_KIND_SHIFT {
+            CAP_SHARES => {
+                let floor = word as u32;
+                let rest = (word >> 32) as u16;
+                let share = floor + u32::from(worker < rest);
                 let count = &shard.profiles[p];
                 let c = count.load(Ordering::Relaxed);
                 if c >= share {
@@ -369,12 +398,13 @@ impl InFlightCap {
                 count.store(c + 1, Ordering::Relaxed);
                 token |= COUNTED_SHARE;
             }
-            ProfileCap::Shared(cap) => {
-                if !take_shared(&self.shared[p], cap) {
+            CAP_SHARED => {
+                if !take_shared(&self.shared[p], word as u32) {
                     return Err(self.shed(shard));
                 }
                 token |= COUNTED_SHARED;
             }
+            _ => {}
         }
         match self.take_lane(shard, env.lane()) {
             Some(bits) => token |= bits,
@@ -464,33 +494,17 @@ impl Admit for InFlightCap {
 
     fn prepare(&mut self, workers: u16, profiles: &ProfileTable) {
         let workers = workers.max(1);
-        let n = profiles.len();
         self.workers = workers;
         let w = usize::from(workers);
-        let mut caps = Vec::with_capacity(n);
-        let mut shares = vec![0u32; n * w];
-        for (i, p) in profiles.iter().enumerate() {
-            caps.push(match p.budget.max_in_flight {
-                None => ProfileCap::None,
-                Some(cap) if u64::from(cap) >= 4 * u64::from(workers) => {
-                    // Exact shares: floor plus the remainder spread over the first workers.
-                    let floor = cap / u32::from(workers);
-                    let rest = cap % u32::from(workers);
-                    for k in 0..w {
-                        shares[i * w + k] = floor + u32::from((k as u32) < rest);
-                    }
-                    ProfileCap::Shares
-                }
-                Some(cap) => ProfileCap::Shared(cap),
-            });
-        }
-        self.caps = caps.into_boxed_slice();
-        self.shares = shares.into_boxed_slice();
-        self.shared = (0..n).map(|_| AtomicU32::new(0)).collect();
+        // Sized for every profile id, so a reload that adds profiles finds
+        // their counters.
+        self.caps = (0..MAX_PROFILES).map(|_| AtomicU64::new(0)).collect();
+        self.shared = (0..MAX_PROFILES).map(|_| AtomicU32::new(0)).collect();
+        self.reload(profiles);
         self.shards = (0..w)
             .map(|k| WorkerShard {
                 in_flight: AtomicU32::new(0),
-                profiles: (0..n).map(|_| AtomicU32::new(0)).collect(),
+                profiles: (0..MAX_PROFILES).map(|_| AtomicU32::new(0)).collect(),
                 lanes: self.reserves.iter().map(|_| AtomicU32::new(0)).collect(),
                 pool: AtomicU32::new(0),
                 jitter: AtomicU64::new(
@@ -499,6 +513,20 @@ impl Admit for InFlightCap {
             })
             .collect();
         self.prepare_reserves();
+    }
+
+    fn reload(&self, profiles: &ProfileTable) {
+        // A profile the table no longer has loses its cap; its counters keep
+        // the requests still in flight until they are released.
+        // The table is dense by id. The new words are stored before the
+        // table is published, so a worker that sees the table sees them.
+        let mut table = profiles.iter();
+        for cap in &*self.caps {
+            let word = table
+                .next()
+                .map_or(0, |p| cap_word(p.budget.max_in_flight, self.workers));
+            cap.store(word, Ordering::Relaxed);
+        }
     }
 
     fn admit(&self, worker: WorkerId, env: &Envelope) -> Result<Admitted, Shed> {
@@ -679,6 +707,75 @@ mod tests {
         cap.release_at(w, &env(1), b);
         assert_eq!(cap.shards[1].in_flight.load(Ordering::Relaxed), 0);
         assert_eq!(cap.shared[0].load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_in_flight_cap_reload_applies_new_budgets_to_new_requests() {
+        let mut cap = InFlightCap::new();
+        cap.prepare(8, &table(&[Some(3)]));
+        let held: Vec<_> = (0..3u16)
+            .map(|k| (k, cap.admit_at(k, &env(0)).unwrap()))
+            .collect();
+        // Lowered under what is in flight: refused until enough are released.
+        cap.reload(&table(&[Some(2)]));
+        assert!(cap.admit_at(5, &env(0)).is_err());
+        let mut held = held.into_iter();
+        let (k, a) = held.next().unwrap();
+        cap.release_at(k, &env(0), a);
+        assert!(cap.admit_at(5, &env(0)).is_err());
+        let (k, a) = held.next().unwrap();
+        cap.release_at(k, &env(0), a);
+        let fresh = cap.admit_at(5, &env(0)).unwrap();
+        // Raised past the shares threshold: requests admitted on the shared
+        // counter give back to it, new ones count on their worker.
+        cap.reload(&table(&[Some(64)]));
+        let share = cap.admit_at(5, &env(0)).unwrap();
+        assert_eq!(share.token & COUNTED_SHARE, COUNTED_SHARE);
+        for (k, a) in held {
+            cap.release_at(k, &env(0), a);
+        }
+        cap.release_at(5, &env(0), fresh);
+        assert_eq!(cap.shared[0].load(Ordering::Relaxed), 0);
+        let mut total = 1;
+        for k in 0..8u16 {
+            while cap.admit_at(k, &env(0)).is_ok() {
+                total += 1;
+            }
+        }
+        assert_eq!(total, 64);
+        // Worker 5 held its share of 8 and gave one back.
+        cap.release_at(5, &env(0), share);
+        assert_eq!(cap.shards[5].profiles[0].load(Ordering::Relaxed), 7);
+    }
+
+    #[test]
+    fn test_in_flight_cap_reload_adds_and_removes_profile_caps() {
+        let mut cap = InFlightCap::new();
+        cap.prepare(2, &table(&[None]));
+        assert!(cap.admit_at(0, &env(1)).is_ok());
+        // A profile added by a reload is capped from its first request.
+        cap.reload(&table(&[None, Some(1)]));
+        let a = cap.admit_at(0, &env(1)).unwrap();
+        assert!(cap.admit_at(1, &env(1)).is_err());
+        // Removed again: no cap, and the request in flight still gives back.
+        cap.reload(&table(&[None]));
+        assert!(cap.admit_at(1, &env(1)).is_ok());
+        cap.release_at(0, &env(1), a);
+        assert_eq!(cap.shared[1].load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_cap_word_packs_shares_and_caps() {
+        assert_eq!(cap_word(None, 4) >> CAP_KIND_SHIFT, CAP_NONE);
+        let w = cap_word(Some(18), 4);
+        assert_eq!(
+            (w >> CAP_KIND_SHIFT, w as u32, (w >> 32) as u16),
+            (CAP_SHARES, 4, 2)
+        );
+        let w = cap_word(Some(u32::MAX), 1);
+        assert_eq!((w >> CAP_KIND_SHIFT, w as u32), (CAP_SHARES, u32::MAX));
+        let w = cap_word(Some(3), 8);
+        assert_eq!((w >> CAP_KIND_SHIFT, w as u32), (CAP_SHARED, 3));
     }
 
     #[test]

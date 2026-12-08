@@ -291,19 +291,21 @@ impl http_net::Output for OutBuf {
 /// Makes room for `additional` more bytes. Growing a buffer frees its old
 /// block; when `wipe` is set the contents move to the new block first and
 /// the old one is zeroed, so no freed block keeps them (D-111).
+/// Without `wipe` it is `Vec::reserve`, and the check is the one bool.
+#[cfg(feature = "http1")]
+#[inline]
 pub(crate) fn reserve_wiping(buf: &mut Vec<u8>, additional: usize, wipe: bool) {
-    if buf.capacity() - buf.len() >= additional {
-        return;
-    }
-    if !wipe {
+    if wipe && buf.capacity() - buf.len() < additional {
+        drop(grow_wiping(buf, additional));
+    } else {
         buf.reserve(additional);
-        return;
     }
-    drop(grow_wiping(buf, additional));
 }
 
 /// Moves `buf` into a block with room for `additional` more bytes and
 /// returns the old block, zeroed, for the caller to free.
+#[cold]
+#[inline(never)]
 fn grow_wiping(buf: &mut Vec<u8>, additional: usize) -> Vec<u8> {
     let need = buf.len().saturating_add(additional);
     let mut grown = Vec::with_capacity(need.max(buf.capacity().saturating_mul(2)));
@@ -314,8 +316,11 @@ fn grow_wiping(buf: &mut Vec<u8>, additional: usize) -> Vec<u8> {
 }
 
 /// Appends `bytes`, growing as `reserve_wiping` does.
+#[inline]
 pub(crate) fn extend_wiping(buf: &mut Vec<u8>, bytes: &[u8], wipe: bool) {
-    reserve_wiping(buf, bytes.len(), wipe);
+    if wipe && buf.capacity() - buf.len() < bytes.len() {
+        drop(grow_wiping(buf, bytes.len()));
+    }
     buf.extend_from_slice(bytes);
 }
 

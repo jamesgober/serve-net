@@ -298,26 +298,31 @@ impl<'a> HttpRequest<'a> {
 
 /// A request a pool thread answers: the head, the normalized facts, the body.
 struct OwnedRequest {
-    head: OwnedRequestHead,
+    /// `None` only inside `drop`.
+    head: Option<OwnedRequestHead>,
     client: ClientInfo,
     authority: Option<Box<str>>,
     body: Box<[u8]>,
 }
 
 impl Drop for OwnedRequest {
-    /// The body copy is zeroed on every profile (D-111): an offloaded
+    /// The copies are zeroed on every profile (D-111, D-140): an offloaded
     /// request is slow work, and a 64 KiB body costs about 2 to 5 us
-    /// [est.]. The head is http-net's copy, which has no way to zero it.
+    /// [est.]. The head's zeroing covers its spare capacity too.
     fn drop(&mut self) {
         crate::engine::wipe_bytes(&mut self.body);
+        if let Some(head) = self.head.take() {
+            head.wipe();
+        }
     }
 }
 
 impl DetachedRequest<HttpFamily> for OwnedRequest {
     fn with(&self, call: &mut dyn FnMut(&HttpRequest<'_>)) {
+        let Some(head) = &self.head else { return };
         call(&HttpRequest {
             head: HttpHead {
-                raw: self.head.view(),
+                raw: head.view(),
                 client: self.client,
                 authority: self.authority.as_deref(),
                 h2_websocket: false,
@@ -534,6 +539,10 @@ pub struct HttpParts {
     /// `respond` wrote a head that a body follows; serve-net sends the body
     /// from here (`Family::reply_body`).
     send_body: bool,
+    /// The connection's profile wipes: set each time the parts are readied,
+    /// so a field value or body that outgrows its block zeroes the block it
+    /// leaves, and a body set again zeroes the one it replaces (D-140).
+    wipe: bool,
 }
 
 /// Reading a reply back, through [`Reply::parts`](crate::Reply::parts): what
@@ -601,6 +610,7 @@ impl HttpParts {
     fn next_part(&mut self, wipe: bool) {
         self.sent += self.body.len() as u64;
         self.head_sent = true;
+        self.wipe = wipe;
         if wipe {
             crate::engine::wipe_bytes(&mut self.values);
             crate::engine::wipe_bytes(&mut self.body);
@@ -632,6 +642,16 @@ impl HttpParts {
         self.head_sent = false;
         self.fault = None;
         self.send_body = false;
+        self.wipe = wipe;
+    }
+
+    /// Empties the copied body, zeroing it first on a wiping profile.
+    #[inline]
+    fn drop_body(&mut self) {
+        if self.wipe {
+            crate::engine::wipe_bytes(&mut self.body);
+        }
+        self.body.clear();
     }
 
     /// Checks a sized stream's next part against its length before any of
@@ -688,7 +708,12 @@ pub struct ReplyStream<'a> {
 impl ReplyStream<'_> {
     /// Adds bytes to this part. They are copied, and leave when `call` returns.
     pub fn send(&mut self, bytes: &[u8]) -> &mut Self {
-        self.parts.body.extend_from_slice(bytes);
+        let p = &mut *self.parts;
+        if p.wipe {
+            crate::engine::extend_wiping(&mut p.body, bytes, true);
+        } else {
+            p.body.extend_from_slice(bytes);
+        }
         self
     }
 
@@ -819,7 +844,11 @@ impl Reply<HttpFamily> {
         let value = value.as_ref();
         let (ns, vs) = (p.names.len() as u32, p.values.len() as u32);
         p.names.extend_from_slice(name.as_bytes());
-        p.values.extend_from_slice(value);
+        if p.wipe {
+            crate::engine::extend_wiping(&mut p.values, value, true);
+        } else {
+            p.values.extend_from_slice(value);
+        }
         p.spans
             .push((ns, p.names.len() as u32, vs, p.values.len() as u32));
         self
@@ -828,15 +857,21 @@ impl Reply<HttpFamily> {
     /// Sets the body, copied into the reply's reused buffer.
     pub fn body(&mut self, bytes: &[u8]) -> &mut Self {
         let p = &mut self.parts;
-        p.body.clear();
-        p.body.extend_from_slice(bytes);
+        if p.wipe {
+            crate::engine::wipe_bytes(&mut p.body);
+            p.body.clear();
+            crate::engine::extend_wiping(&mut p.body, bytes, true);
+        } else {
+            p.body.clear();
+            p.body.extend_from_slice(bytes);
+        }
         p.body_static = None;
         self
     }
 
     /// Sets a static body, not copied.
     pub fn body_static(&mut self, bytes: &'static [u8]) -> &mut Self {
-        self.parts.body.clear();
+        self.parts.drop_body();
         self.parts.body_static = Some(bytes);
         self
     }
@@ -1087,7 +1122,7 @@ impl Family for HttpFamily {
 
     fn detach(&self, request: &HttpRequest<'_>) -> Option<Box<dyn DetachedRequest<Self>>> {
         Some(Box::new(OwnedRequest {
-            head: request.head.raw.to_owned(),
+            head: Some(request.head.raw.to_owned()),
             client: request.head.client,
             authority: request.head.authority.map(Box::from),
             body: Box::from(request.body),
@@ -1509,5 +1544,31 @@ mod tests {
         r.header("x", "secret").body(b"secret");
         r.parts.clear(true);
         assert!(r.parts.values.is_empty() && r.parts.body.is_empty() && r.parts.spans.is_empty());
+    }
+
+    #[test]
+    fn test_parts_readied_on_a_wiping_profile_grow_through_the_wipe() {
+        let mut r = HttpReply::new(HttpParts::default());
+        assert!(!r.parts.wipe);
+        r.parts.clear(true);
+        assert!(r.parts.wipe);
+        // Values and the body outgrow their first blocks; the copies are
+        // whole after each move (the old block is zeroed by `grow_wiping`).
+        let long = vec![b'v'; 300];
+        r.header("x-a", "1").header("x-b", &long[..]);
+        assert_eq!(r.parts.header("x-b"), Some(&long[..]));
+        r.body(b"short").body(&long);
+        assert_eq!(r.parts.body(), &long[..]);
+        r.body_static(b"static");
+        assert!(r.parts.body.is_empty());
+        assert_eq!(r.parts.body(), b"static");
+        r.stream().send(b"a").send(&long);
+        assert_eq!(r.parts.body().len(), 301);
+        r.parts.next_part(false);
+        assert!(!r.parts.wipe);
+        r.parts.clear(true);
+        assert!(r.parts.wipe);
+        r.parts.clear(false);
+        assert!(!r.parts.wipe);
     }
 }

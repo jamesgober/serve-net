@@ -13,6 +13,30 @@
 
 ---
 
+## [0.11.5] - 2026-12-07
+
+### Added
+
+- `Admit::reload`, with a default that changes nothing: a reload that
+  applies calls it with the new profile table before any connection can
+  see it.
+
+### Changed
+
+- `InFlightCap` takes a reload's `max_in_flight` values from the next
+  request: a changed, added, or removed profile cap applies at once, and
+  requests already admitted keep their slots. Before, the caps stayed as
+  they were at start until a restart. Its counters are now sized for every
+  profile id at start: about 1 KiB per worker.
+
+### Security
+
+- An offload job's copy of the request head is zeroed when the job drops
+  it, on every profile, as its body already was.
+- On a profile that wipes buffers, the reply a service builds zeroes the
+  block it leaves when a field value or the body grows, and a body set
+  again zeroes the one it replaces.
+
 ## [0.11.4] - 2026-12-07
 
 ### Added
@@ -818,7 +842,11 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.5...HEAD
+[0.11.5]: https://github.com/jamesgober/serve-net/compare/v0.11.4...v0.11.5
+[0.11.4]: https://github.com/jamesgober/serve-net/compare/v0.11.3...v0.11.4
+[0.11.3]: https://github.com/jamesgober/serve-net/compare/v0.11.2...v0.11.3
+[0.11.2]: https://github.com/jamesgober/serve-net/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/jamesgober/serve-net/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/jamesgober/serve-net/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/jamesgober/serve-net/compare/v0.10.0...v0.10.1

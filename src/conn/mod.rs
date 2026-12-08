@@ -248,6 +248,9 @@ impl<F: Family, S: Service<F>, H: Hooks> crate::notify::ServerEvents for Shared<
     fn drain_finished(&self, report: &crate::running::DrainReport) {
         self.observer.drain_finished(report);
     }
+    fn profiles_changing(&self, profiles: &crate::config::ProfileTable) {
+        crate::hooks::Admit::reload(&self.admit, profiles);
+    }
     fn reloaded(&self, summary: &crate::reload::ReloadSummary) {
         self.observer.reloaded(summary);
     }
