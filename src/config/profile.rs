@@ -58,8 +58,12 @@ impl Budget {
     /// server's soft connection cap: other profiles get the cap less every
     /// dedication, and this profile uses the rest of the cap once its own are
     /// taken. On the blocking driver a worker is a connection's thread, so
-    /// this is a seat that stays free; it costs one atomic per connection on
-    /// the profile, and capacity other profiles give up.
+    /// this is a seat that stays free. On the reactor it is the same seat,
+    /// and the profile's connections share worker threads with the rest; to
+    /// give them threads of their own, serve the profile on a listener with
+    /// its own workers ([`ListenerSpec::workers`](crate::ListenerSpec::workers)).
+    /// It costs one atomic per connection on the profile, and capacity other
+    /// profiles give up.
     #[must_use]
     pub const fn dedicated_workers(mut self, n: u16) -> Self {
         self.dedicated = Some(n);

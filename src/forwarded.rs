@@ -17,7 +17,7 @@
 //!   identifier, or a list in a single-address field is a refusal.
 //! - IPv4-mapped IPv6 entries are normalized before the trust test.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::client::Scheme;
 use crate::config::{ForwardedSource, MissingHeader, UnknownClient};
@@ -43,35 +43,59 @@ pub(crate) trait FieldLines<'h> {
 /// At most this many field lines of one forwarding field are read; more is a refusal.
 pub(crate) const MAX_LINES: usize = 32;
 
-/// The field lines of one field, collected without allocation.
-pub(crate) struct Lines<'h> {
-    lines: [&'h [u8]; MAX_LINES],
-    len: usize,
+/// The field lines of one field, collected without allocation. Nearly every
+/// request has at most one line of a forwarding field, so that case writes
+/// one slice; the array for more is filled only when a second line arrives.
+pub(crate) struct Lines<'h>(Held<'h>);
+
+// The size gap is the point: the large variant lives on the stack and is
+// filled only for a second line; boxing it would allocate on the request path.
+#[expect(clippy::large_enum_variant)]
+enum Held<'h> {
+    /// No line yet (`None`), or one.
+    One(Option<&'h [u8]>),
+    /// Two lines or more.
+    Many {
+        lines: [&'h [u8]; MAX_LINES],
+        len: usize,
+    },
 }
 
 impl<'h> Lines<'h> {
     pub(crate) fn new() -> Self {
-        Lines {
-            lines: [&[]; MAX_LINES],
-            len: 0,
-        }
+        Lines(Held::One(None))
     }
 
     pub(crate) fn push(&mut self, line: &'h [u8]) -> Result<(), WalkError> {
-        if self.len == MAX_LINES {
-            return Err(WalkError::TooManyLines);
+        match &mut self.0 {
+            Held::One(slot @ None) => *slot = Some(line),
+            Held::One(Some(first)) => {
+                let mut lines: [&'h [u8]; MAX_LINES] = [&[]; MAX_LINES];
+                lines[0] = first;
+                lines[1] = line;
+                self.0 = Held::Many { lines, len: 2 };
+            }
+            Held::Many { lines, len } => {
+                if *len == MAX_LINES {
+                    return Err(WalkError::TooManyLines);
+                }
+                lines[*len] = line;
+                *len += 1;
+            }
         }
-        self.lines[self.len] = line;
-        self.len += 1;
         Ok(())
     }
 
     fn as_slice(&self) -> &[&'h [u8]] {
-        &self.lines[..self.len]
+        match &self.0 {
+            Held::One(None) => &[],
+            Held::One(Some(line)) => core::slice::from_ref(line),
+            Held::Many { lines, len } => &lines[..*len],
+        }
     }
 
     fn clear(&mut self) {
-        self.len = 0;
+        self.0 = Held::One(None);
     }
 }
 
@@ -159,11 +183,25 @@ pub(crate) fn resolve_from<'h, T: Trust, F: FieldLines<'h>>(
         ForwardedSource::SingleAddress(name) => name,
     };
     head.field_lines(name, &mut lines)?;
-    let has_element = lines
-        .as_slice()
-        .iter()
-        .any(|l| l.iter().any(|&b| b != b',' && b != b' ' && b != b'\t'));
-    if !has_element {
+    // The list walks find an empty field themselves (no element walked), so
+    // the common case reads each byte once. A single-address field checks
+    // first, since there a bare comma is a field with no address, not a list.
+    let found = match rules.source {
+        ForwardedSource::SingleAddress(_) => {
+            let has_element = lines
+                .as_slice()
+                .iter()
+                .any(|l| l.iter().any(|&b| b != b',' && b != b' ' && b != b'\t'));
+            if has_element {
+                Some(single(&lines)?)
+            } else {
+                None
+            }
+        }
+        ForwardedSource::XForwardedFor => walk(rules, lines.as_slice(), parse_xff_entry, false)?,
+        ForwardedSource::Forwarded => walk(rules, lines.as_slice(), parse_forwarded_element, true)?,
+    };
+    let Some(mut out) = found else {
         return match rules.missing {
             MissingHeader::Refuse => Err(WalkError::Missing),
             MissingHeader::UsePeer => {
@@ -183,11 +221,6 @@ pub(crate) fn resolve_from<'h, T: Trust, F: FieldLines<'h>>(
                 Ok(out)
             }
         };
-    }
-    let mut out = match rules.source {
-        ForwardedSource::SingleAddress(_) => single(&lines)?,
-        ForwardedSource::XForwardedFor => walk(rules, lines.as_slice(), parse_xff_entry, false)?,
-        ForwardedSource::Forwarded => walk(rules, lines.as_slice(), parse_forwarded_element, true)?,
     };
     if out.client.is_none() && rules.unknown == UnknownClient::Refuse {
         return Err(WalkError::UnknownRefused);
@@ -265,16 +298,17 @@ fn single<'h>(lines: &Lines<'h>) -> Result<Resolved<'h>, WalkError> {
     }
 }
 
-/// Walks the elements of `lines` from the right.
+/// Walks the elements of `lines` from the right; `None` when the lines hold
+/// no element at all (the field is missing).
 fn walk<'h, T: Trust>(
     rules: &Rules<'_, T>,
     lines: &[&'h [u8]],
-    parse: fn(&[u8]) -> Result<Node, WalkError>,
+    parse: impl Fn(&[u8]) -> Result<Node, WalkError>,
     quotes: bool,
-) -> Result<Resolved<'h>, WalkError> {
+) -> Result<Option<Resolved<'h>>, WalkError> {
     let max = usize::from(rules.max_hops.max(1));
     let mut walked = 0usize;
-    let mut leftmost: Option<Node> = None;
+    let mut leftmost: Option<(IpAddr, u16)> = None;
     for line in lines.iter().rev() {
         for element in RevElements::new(line, quotes) {
             let element = element?;
@@ -286,42 +320,41 @@ fn walk<'h, T: Trust>(
                 Node::Addr(ip, port) => {
                     let ip = normalize(ip);
                     if rules.trusted.trusts(ip) {
-                        leftmost = Some(Node::Addr(ip, port));
+                        leftmost = Some((ip, port));
                         continue;
                     }
-                    return Ok(Resolved {
+                    return Ok(Some(Resolved {
                         client: Some(ip),
                         port,
                         hops: hops(walked),
                         scheme: None,
                         host: None,
                         forwarded: true,
-                    });
+                    }));
                 }
                 Node::Unknown => {
-                    return Ok(Resolved {
+                    return Ok(Some(Resolved {
                         client: None,
                         port: 0,
                         hops: hops(walked),
                         scheme: None,
                         host: None,
                         forwarded: true,
-                    });
+                    }));
                 }
             }
         }
     }
-    match leftmost {
-        Some(Node::Addr(ip, port)) => Ok(Resolved {
-            client: Some(ip),
-            port,
-            hops: hops(walked),
-            scheme: None,
-            host: None,
-            forwarded: true,
-        }),
-        _ => Err(WalkError::Malformed),
-    }
+    // Every walked entry is an address (an unknown one returned above), so
+    // no leftmost address means nothing was walked.
+    Ok(leftmost.map(|(ip, port)| Resolved {
+        client: Some(ip),
+        port,
+        hops: hops(walked),
+        scheme: None,
+        host: None,
+        forwarded: true,
+    }))
 }
 
 fn hops(walked: usize) -> u8 {
@@ -413,9 +446,49 @@ fn trim_ows(v: &[u8]) -> &[u8] {
     &v[s..e]
 }
 
+/// A dotted-quad IPv4 address read straight from bytes: four decimal
+/// octets of at most 255, each one to three digits with no leading zero.
+/// Every address it accepts, `Ipv4Addr::from_str` accepts with the same
+/// value; anything else is `None` and goes to the standard parser, so the
+/// accepted set stays exactly the standard one (`test_v4_fast_agrees_with_std`).
+#[inline]
+fn parse_v4_fast(s: &[u8]) -> Option<Ipv4Addr> {
+    let mut octets = [0u8; 4];
+    let mut i = 0;
+    for (k, octet) in octets.iter_mut().enumerate() {
+        if k > 0 {
+            if s.get(i) != Some(&b'.') {
+                return None;
+            }
+            i += 1;
+        }
+        let start = i;
+        let mut v: u16 = 0;
+        while let Some(&b) = s.get(i) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            if i - start == 3 {
+                return None;
+            }
+            v = v * 10 + u16::from(b - b'0');
+            i += 1;
+        }
+        let len = i - start;
+        if len == 0 || (len > 1 && s[start] == b'0') {
+            return None;
+        }
+        *octet = u8::try_from(v).ok()?;
+    }
+    (i == s.len()).then(|| Ipv4Addr::from(octets))
+}
+
 /// An `X-Forwarded-For` entry: an IPv4 or IPv6 literal, IPv6 optionally in
 /// brackets, no port, no zone id.
 fn parse_xff_entry(entry: &[u8]) -> Result<Node, WalkError> {
+    if let Some(ip) = parse_v4_fast(entry) {
+        return Ok(Node::Addr(IpAddr::V4(ip), 0));
+    }
     let text = core::str::from_utf8(entry).map_err(|_| WalkError::Malformed)?;
     let inner = match text.strip_prefix('[') {
         Some(rest) => {
@@ -518,7 +591,10 @@ fn parse_node(value: &[u8]) -> Result<Node, WalkError> {
             Some(at) => (&text[..at], &text[at..]),
             None => (text, ""),
         };
-        let ip: std::net::Ipv4Addr = h.parse().map_err(|_| WalkError::Malformed)?;
+        let ip = match parse_v4_fast(h.as_bytes()) {
+            Some(ip) => ip,
+            None => h.parse().map_err(|_| WalkError::Malformed)?,
+        };
         (IpAddr::V4(ip), p)
     };
     let port = match port.strip_prefix(':') {
@@ -1057,6 +1133,123 @@ pub(crate) mod tests {
             xff("10.0.0.2", "10.0.0.0/8", &lines),
             Err(WalkError::TooManyLines)
         );
+        // The limit itself is accepted, through the step from one held line
+        // to the array.
+        let mut lines = vec![line; MAX_LINES - 1];
+        lines.push(("x-forwarded-for", b"203.0.113.5"));
+        let r = xff("10.0.0.2", "10.0.0.0/8", &lines).unwrap();
+        assert_eq!(r.client, Some(ip("203.0.113.5")));
+        assert_eq!(r.hops, 1);
+    }
+
+    #[test]
+    fn test_lines_hold_one_then_many_in_order() {
+        let mut lines = Lines::new();
+        assert!(lines.as_slice().is_empty());
+        lines.push(b"a").unwrap();
+        assert_eq!(lines.as_slice(), [&b"a"[..]]);
+        lines.push(b"b").unwrap();
+        lines.push(b"c").unwrap();
+        assert_eq!(lines.as_slice(), [&b"a"[..], b"b", b"c"]);
+        lines.clear();
+        assert!(lines.as_slice().is_empty());
+        lines.push(b"d").unwrap();
+        assert_eq!(lines.as_slice(), [&b"d"[..]]);
+    }
+
+    #[test]
+    fn test_v4_fast_edge_cases_agree_with_std() {
+        let mut cases: Vec<String> = [
+            "0.0.0.0",
+            "255.255.255.255",
+            "256.0.0.1",
+            "1.2.3.256",
+            "01.2.3.4",
+            "1.2.3.04",
+            "1.2.3.00",
+            "1.2.3.000",
+            "1.2.3.0004",
+            "1.2.3",
+            "1.2.3.4.",
+            "1.2.3.4.5",
+            "1..2.3",
+            ".1.2.3.4",
+            "1.2.3.4 ",
+            " 1.2.3.4",
+            "+1.2.3.4",
+            "1.2.3.-4",
+            "1.2.3.4:80",
+            "\u{0661}.2.3.4",
+            "",
+            ".",
+            "...",
+            "999.999.999.999",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        // Every octet text of one to four digits, first and last.
+        for n in 0..10_000u32 {
+            for width in 1..=4 {
+                let d = format!("{n:0width$}");
+                if d.len() == width {
+                    cases.push(format!("{d}.0.0.0"));
+                    cases.push(format!("0.0.0.{d}"));
+                }
+            }
+        }
+        for case in &cases {
+            assert_eq!(
+                parse_v4_fast(case.as_bytes()),
+                case.parse::<Ipv4Addr>().ok(),
+                "{case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_xff_empty_lines_beside_an_element_are_skipped() {
+        // An empty line on either side of a real one is not a missing field.
+        let lines: &[(&str, &[u8])] = &[
+            ("x-forwarded-for", b" , "),
+            ("x-forwarded-for", b"203.0.113.1"),
+            ("x-forwarded-for", b","),
+        ];
+        let r = xff("10.0.0.2", "10.0.0.0/8", lines).unwrap();
+        assert_eq!(r.client, Some(ip("203.0.113.1")));
+        assert_eq!(r.hops, 1);
+    }
+
+    /// The walk alone, over a head http-net parsed: the request benchmarks
+    /// measure it only as the difference of two runs, which is wider than
+    /// the walk on a busy host (`docs/PERFORMANCE.md`).
+    #[test]
+    #[ignore = "a timing loop; run by hand with --release and --nocapture"]
+    fn test_walk_cost_on_a_parsed_head() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let trusted = TrustedProxies::loopback();
+        let r = rules(ForwardedSource::XForwardedFor, &trusted);
+        let mut conn = http_net::ServerConn::new();
+        let _ = conn.feed(
+            b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\
+              X-Forwarded-For: 198.51.100.7, 203.0.113.9, 127.0.0.1\r\nAccept: */*\r\n\r\n",
+        );
+        let http_net::ServerEvent::Request(head) = conn.poll().unwrap() else {
+            panic!("no request head");
+        };
+        let peer = ip("127.0.0.1");
+        let found = resolve(peer, 4000, &r, &head).unwrap();
+        assert_eq!(found.client, Some(ip("203.0.113.9")));
+        let n = 5_000_000u32;
+        for _ in 0..3 {
+            let start = Instant::now();
+            for _ in 0..n {
+                black_box(resolve(black_box(peer), 4000, black_box(&r), black_box(&head)).unwrap());
+            }
+            let ns = start.elapsed().as_secs_f64() * 1e9 / f64::from(n);
+            eprintln!("three-entry walk: {ns:.1} ns");
+        }
     }
 
     #[test]
@@ -1120,6 +1313,18 @@ pub(crate) mod tests {
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(512))]
+
+            /// The fast IPv4 reader and the standard parser agree on every
+            /// input: the same address, or both refuse.
+            #[test]
+            fn test_v4_fast_agrees_with_std(
+                text in "[0-9.]{0,20}",
+                bytes in proptest::collection::vec(any::<u8>(), 0..20),
+            ) {
+                prop_assert_eq!(parse_v4_fast(text.as_bytes()), text.parse::<Ipv4Addr>().ok());
+                let std = core::str::from_utf8(&bytes).ok().and_then(|t| t.parse::<Ipv4Addr>().ok());
+                prop_assert_eq!(parse_v4_fast(&bytes), std);
+            }
 
             /// The walk never panics, stays within its bounds, and returns
             /// only the peer or an address that appears in the input.
