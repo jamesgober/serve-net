@@ -11,6 +11,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `Running::drain` starts the drain as soon as the door is closed. It no
+  longer waits up to 50 ms for accepting to go quiet: net-io 0.8 closes the
+  door only once no accept is under way, and its drain gives a just-accepted
+  connection up to a second (`first_request_grace`) to send its first request.
+
 ---
 
 ## [0.11.5] - 2026-12-07
