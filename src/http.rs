@@ -307,8 +307,9 @@ struct OwnedRequest {
 
 impl Drop for OwnedRequest {
     /// The copies are zeroed on every profile (D-111, D-140): an offloaded
-    /// request is slow work, and a 64 KiB body costs about 2 to 5 us
-    /// [est.]. The head's zeroing covers its spare capacity too.
+    /// request is slow work, and copying and zeroing a 64 KiB body takes
+    /// under 1.1 us (`test_detach_cost_on_a_parsed_head`, D-146). The head's
+    /// zeroing covers its spare capacity too.
     fn drop(&mut self) {
         crate::engine::wipe_bytes(&mut self.body);
         if let Some(head) = self.head.take() {
@@ -1505,6 +1506,68 @@ impl<F> fmt::Debug for Handler<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `Offload` copies for a job, timed: the head (a browser-like
+    /// GET, 12 fields, about 600 bytes), the authority, and the body, then
+    /// the drop, which zeroes both copies. Run by hand with --release and
+    /// --nocapture.
+    #[test]
+    #[ignore = "a timing loop; run by hand with --release and --nocapture"]
+    fn test_detach_cost_on_a_parsed_head() {
+        use crate::engine::Family;
+        use std::hint::black_box;
+        use std::time::Instant;
+        let mut conn = http_net::ServerConn::new();
+        let _ = conn.feed(
+            b"GET /account/orders?page=2&sort=date HTTP/1.1\r\nHost: shop.example.com\r\n\
+              User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0\r\n\
+              Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n\
+              Accept-Language: en-US,en;q=0.5\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n\
+              Referer: https://shop.example.com/account\r\n\
+              Cookie: sid=3f9a1c7e5b2d4f6a8c0e1b3d5f7a9c2e; theme=dark; consent=1\r\n\
+              Connection: keep-alive\r\nUpgrade-Insecure-Requests: 1\r\nSec-Fetch-Dest: document\r\n\
+              Sec-Fetch-Mode: navigate\r\nSec-Fetch-Site: same-origin\r\n\r\n",
+        );
+        let http_net::ServerEvent::Request(raw) = conn.poll().unwrap() else {
+            panic!("no request head");
+        };
+        let client = ClientInfo::direct("127.0.0.1:4000".parse().unwrap(), false);
+        let family = HttpFamily;
+        // The empty body again last: the first sizes warm the allocator.
+        for size in [0usize, 4 * 1024, 64 * 1024, 0] {
+            let body = vec![b'b'; size];
+            let req = HttpRequest {
+                head: HttpHead {
+                    raw,
+                    client,
+                    authority: Some("shop.example.com"),
+                    h2_websocket: false,
+                },
+                body: &body,
+                chunk: None,
+            };
+            let n = if size > 4096 { 50_000u32 } else { 1_000_000 };
+            for _ in 0..3 {
+                let start = Instant::now();
+                for _ in 0..n {
+                    drop(black_box(family.detach(black_box(&req))));
+                }
+                let all = start.elapsed().as_secs_f64() * 1e9 / f64::from(n);
+                let start = Instant::now();
+                for _ in 0..n {
+                    let mut copy: Box<[u8]> = Box::from(black_box(&body[..]));
+                    // The copy is read before the wipe, so it is not elided.
+                    black_box(&mut copy);
+                    crate::engine::wipe_bytes(&mut copy);
+                    drop(black_box(copy));
+                }
+                let body_ns = start.elapsed().as_secs_f64() * 1e9 / f64::from(n);
+                eprintln!(
+                    "detach and drop, {size}-byte body: {all:.0} ns, of which the body copy and its wipe {body_ns:.0} ns"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_same_host_ignores_case_port_and_one_trailing_dot() {

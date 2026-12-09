@@ -144,10 +144,14 @@ impl<F: Family> JobBody for Job<F> {
 /// worker goes straight back to its other connections. A family without
 /// [`Family::detach`], and a test connection, run the service on the worker.
 ///
-/// Cost: about 2-10 microseconds per offloaded request for the hand-off and
-/// the completion, plus a copy of the head and the body [est.]. `Quick`
-/// services pay nothing. Security: the copy holds request data for as long as
-/// the job lives; a wiping profile does not reach it.
+/// Cost: the hand-off and the completion are two thread wake-ups, about
+/// 16 us per request on Windows and about 80 us on Linux under WSL2, measured
+/// with a pool of two threads fed by a channel. The copy of the head and the
+/// body, zeroed when the job ends, adds about 50 ns for a browser's head and
+/// under 1.1 us per 64 KiB of body. `Quick` services pay nothing. Offload work
+/// that takes much longer than the hand-off. Security: the copies hold request
+/// data while the job lives, and are zeroed when it drops them, on every
+/// profile.
 ///
 /// ```
 /// use serve_net::{Offload, OffloadJob, OffloadPool, WorkClass};

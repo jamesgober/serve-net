@@ -628,3 +628,76 @@ fn test_drain_returns_when_a_worker_is_stuck() {
     assert!(took < Duration::from_secs(8), "drain took {took:?}");
     let _ = release.send(());
 }
+
+/// Answers on the worker.
+struct OnWorker;
+
+impl HttpService for OnWorker {
+    fn call(&self, _req: &HttpRequest<'_>, _env: &Envelope, reply: &mut HttpReply) -> Outcome {
+        reply.text(200, "ok");
+        Outcome::Done
+    }
+}
+
+/// The same answer from the offload pool.
+struct OnPool;
+
+impl HttpService for OnPool {
+    const WORK: WorkClass = WorkClass::Cpu;
+
+    fn call(&self, _req: &HttpRequest<'_>, _env: &Envelope, reply: &mut HttpReply) -> Outcome {
+        reply.text(200, "ok");
+        Outcome::Done
+    }
+}
+
+/// Round trips of one keep-alive GET on one connection, in ns each.
+fn round_trips(addr: SocketAddr, rounds: u32) -> f64 {
+    const KEEP: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_nodelay(true).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // One reply, to learn its length.
+    s.write_all(KEEP).unwrap();
+    let mut buf = [0u8; 512];
+    let len = s.read(&mut buf).unwrap();
+    let start = Instant::now();
+    for _ in 0..rounds {
+        s.write_all(KEEP).unwrap();
+        s.read_exact(&mut buf[..len]).unwrap();
+    }
+    start.elapsed().as_secs_f64() * 1e9 / f64::from(rounds)
+}
+
+/// What a hand-off to the offload pool costs a request: the same GET served
+/// on the worker and through a pool of two threads fed by a channel, each a
+/// round trip on one loopback connection. The difference is the copy, the
+/// submit, the pool thread's wake, and the completion's way back to the
+/// worker.
+#[test]
+#[ignore = "a timing loop; run by hand with --release and --nocapture"]
+fn test_offload_hand_off_cost() {
+    let keep = serve_net::KeepAlive::new().max_requests(1_000_000);
+    let worker = Server::builder()
+        .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
+        .keep_alive(keep)
+        .serve(OnWorker)
+        .unwrap();
+    let pooled = Server::builder()
+        .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
+        .keep_alive(keep)
+        .dispatch(pool(2, 64))
+        .serve(OnPool)
+        .unwrap();
+    let rounds = 20_000;
+    for _ in 0..3 {
+        let on_worker = round_trips(worker.local_addr().unwrap(), rounds);
+        let on_pool = round_trips(pooled.local_addr().unwrap(), rounds);
+        eprintln!(
+            "round trip: on the worker {on_worker:.0} ns, through the pool {on_pool:.0} ns, difference {:.0} ns",
+            on_pool - on_worker
+        );
+    }
+    let _ = worker.drain(Duration::from_secs(1));
+    let _ = pooled.drain(Duration::from_secs(1));
+}

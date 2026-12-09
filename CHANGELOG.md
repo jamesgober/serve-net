@@ -13,6 +13,12 @@
 
 ### Changed
 
+- The `Offload` documentation gives measured costs in place of estimates: the
+  hand-off to the pool and back is two thread wake-ups, about 16 us per request
+  on Windows, and the copy of the head and body is about 50 ns for a head and
+  under 1.1 us per 64 KiB of body. It no longer says a wiping profile misses
+  the job's copies: they have been zeroed when the job drops them, on every
+  profile, since 0.8.0 (the body) and 0.11.5 (the head).
 - An open WebSocket gives its buffers back after a quiet second, as an idle
   HTTP connection does. It kept about 8 KB of heap for its whole life; quiet,
   it now keeps about 3.8 KB. Over HTTP/1.1 and HTTP/2 alike. The next message

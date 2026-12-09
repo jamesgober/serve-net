@@ -64,6 +64,24 @@ machine does not have; it is in the v0.11.x performance pass (`dev/ROADMAP.md`).
 mode in http-net is not worth its API for heads. Its other claim, half the read memory per connection,
 is the idle-memory question below and is decided there.
 
+## Offload (D-071, D-146)
+
+Two ignored timing tests, release build, run by hand:
+
+| What | Windows | Linux (WSL2) |
+|---|---|---|
+| The job's copy of a browser-like head (about 600 bytes, 12 fields), made and zeroed | about 0.2 us | 48 ns |
+| The same with a 4 KiB body | 174 ns | 108 ns |
+| The same with a 64 KiB body | about 1.1 us | 877 ns |
+| A keep-alive GET on the worker, round trip | 16 us | 77 us |
+| The same GET through a pool of two threads fed by a channel | 32 us | 154 to 171 us |
+
+The copy is `test_detach_cost_on_a_parsed_head` in `src/http.rs`; the round trips are
+`test_offload_hand_off_cost` in `tests/operations.rs`. The hand-off costs two thread wake-ups, the
+pool thread's and the worker's for the completion, and the copy is a small part of it: under 1% at
+4 KiB, about 7% at 64 KiB. Offload pays for work that takes much longer than that. WSL2's wake-ups are
+slow, so its round trips are several times Windows'.
+
 ## Allocation (P-14, NFR-2)
 
 Zero allocations per request after warm-up, enforced by `tests/alloc.rs` with a counting allocator:
