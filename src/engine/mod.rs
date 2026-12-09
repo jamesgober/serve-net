@@ -337,6 +337,26 @@ pub(crate) fn push_str_wiping(s: &mut String, text: &str, wipe: bool) {
     s.push_str(text);
 }
 
+/// Frees `buf`. Under a wiping profile its whole block is zeroed first, the
+/// spare capacity too, where a `drain` leaves the bytes it moved.
+#[cfg(feature = "ws")]
+pub(crate) fn free_wiping(buf: &mut Vec<u8>, wipe: bool) {
+    if wipe {
+        wipe_block(buf);
+    }
+    *buf = Vec::new();
+}
+
+/// Zeroes `buf`'s whole block and leaves it that long, all zeros.
+#[cfg(feature = "ws")]
+pub(crate) fn wipe_block(buf: &mut Vec<u8>) {
+    let cap = buf.capacity();
+    buf.clear();
+    // Within the capacity: no allocation.
+    buf.resize(cap, 0);
+    wipe_bytes(buf);
+}
+
 /// Zeroes `bytes` with writes the optimizer keeps.
 pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {

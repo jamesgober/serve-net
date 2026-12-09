@@ -199,6 +199,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             return Step::Close;
         };
         let now = io.now();
+        link.trim_if_due(now, self.wipe);
         let due = link.last_input + link.interval;
         let slow = link
             .partial_since
@@ -338,6 +339,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             self.state = State::Closed;
             return (consumed, Step::Close);
         }
+        link.arm_trim(|| io.now());
         Self::ws_idle(io, link);
         (consumed, Step::Read)
     }
@@ -408,8 +410,9 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             // A close's wait bounds the messages queued ahead of it too.
             io.bound_write(link.timer);
         } else {
-            // A ping waits until what is queued is sent (D-126).
-            io.set_exchange_deadline(Some(link.timer));
+            // A ping waits until what is queued is sent (D-126). The idle
+            // trim's time comes first if it is sooner (D-145).
+            io.set_exchange_deadline(Some(link.wake_at()));
         }
     }
 
