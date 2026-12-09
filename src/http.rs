@@ -1569,6 +1569,71 @@ mod tests {
         }
     }
 
+    /// T-42 and T-41's costs (D-149): the `Host` against the TLS server name
+    /// per TLS request, and a WebSocket upgrade's `Origin` check.
+    #[test]
+    #[ignore = "a timing loop; run by hand with --release and --nocapture"]
+    fn test_sni_and_origin_check_cost() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let ns_per = |n: u32, f: &mut dyn FnMut()| {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let start = Instant::now();
+                for _ in 0..n {
+                    f();
+                }
+                best = best.min(start.elapsed().as_secs_f64() * 1e9 / f64::from(n));
+            }
+            best
+        };
+        let sni = ns_per(20_000_000, &mut || {
+            black_box(same_host(
+                black_box("Chat.Example.com:443"),
+                black_box("chat.example.com"),
+            ));
+        });
+        eprintln!("Host against the TLS server name: {sni:.1} ns");
+        #[cfg(feature = "ws")]
+        {
+            let mut conn = http_net::ServerConn::new();
+            let _ = conn.feed(
+                b"GET /chat HTTP/1.1\r\nHost: chat.example.com\r\n\
+                  User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0\r\n\
+                  Accept: */*\r\nAccept-Language: en-US,en;q=0.5\r\n\
+                  Accept-Encoding: gzip, deflate, br, zstd\r\nSec-WebSocket-Version: 13\r\n\
+                  Origin: https://chat.example.com\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nConnection: keep-alive, Upgrade\r\n\
+                  Cookie: sid=3f9a1c7e5b2d4f6a8c0e1b3d5f7a9c2e\r\nUpgrade: websocket\r\n\r\n",
+            );
+            let http_net::ServerEvent::Request(raw) = conn.poll().unwrap() else {
+                panic!("no request head");
+            };
+            let head = HttpHead {
+                raw,
+                client: ClientInfo::direct("127.0.0.1:4000".parse().unwrap(), false),
+                authority: Some("chat.example.com"),
+                h2_websocket: false,
+            };
+            struct Quiet;
+            impl crate::WebSocketService for Quiet {
+                fn message(
+                    &self,
+                    _: &Envelope,
+                    _: crate::WsMessage<'_>,
+                    _: &mut crate::WebSocketConn<'_>,
+                ) {
+                }
+            }
+            let target = crate::WebSocketTarget::new(Quiet);
+            assert!(crate::ws::origin_allowed(&head, &target).is_ok());
+            let origin = ns_per(5_000_000, &mut || {
+                black_box(crate::ws::origin_allowed(black_box(&head), &target).is_ok());
+            });
+            eprintln!("WebSocket Origin check, same-origin rule, 12 fields: {origin:.1} ns");
+        }
+    }
+
     #[test]
     fn test_same_host_ignores_case_port_and_one_trailing_dot() {
         assert!(same_host("admin.example.test", "admin.example.test"));

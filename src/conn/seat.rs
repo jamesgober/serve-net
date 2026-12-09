@@ -512,6 +512,43 @@ mod tests {
         assert!(kept.is_quiet());
     }
 
+    /// The soft caps' cost per connection (D-149): seats taken at accept,
+    /// the head that settles them, and the release at close.
+    #[test]
+    #[ignore = "a timing loop; run by hand with --release and --nocapture"]
+    fn test_seat_take_and_release_cost() {
+        use std::hint::black_box;
+        let c = caps(1_000_000);
+        let profile = Cap::new(Some(1_000_000));
+        let t0 = Instant::now();
+        for (label, with_profile) in [
+            ("global and listener caps", false),
+            ("and a profile cap", true),
+        ] {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let n = 2_000_000u32;
+                let start = Instant::now();
+                for i in 0..n {
+                    let (s, over) = Seat::take(
+                        &c.global,
+                        None,
+                        &c.a,
+                        with_profile.then_some(&profile),
+                        id(u64::from(i) + 1),
+                        t0,
+                        Some(GRACE),
+                    );
+                    black_box(over);
+                    assert!(s.speak());
+                    black_box(s.release());
+                }
+                best = best.min(start.elapsed().as_secs_f64() * 1e9 / f64::from(n));
+            }
+            eprintln!("soft caps, {label}: {best:.1} ns per connection");
+        }
+    }
+
     #[test]
     fn test_seat_size() {
         // D-131's cost per connection: this plus the `Arc` counts (16 bytes).
