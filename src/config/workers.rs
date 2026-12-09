@@ -91,7 +91,7 @@ impl Workers {
     /// The thread count the blocking pool runs with. The CI run of the
     /// whole suite on the blocking pool (`serve_net_blocking_tests`) gives
     /// `Auto` 64: every blocking worker holds a thread and, on Windows, a
-    /// loopback wake socket from the start, and 256 of each per test server,
+    /// wake socket from the start, and 256 of each per test server,
     /// four tests at a time, ran a small runner out of socket buffers
     /// (WSAENOBUFS at start, D-134). Tests that need a pool size set it.
     pub(crate) fn blocking_threads(&self) -> u16 {

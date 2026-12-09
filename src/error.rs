@@ -388,7 +388,7 @@ impl fmt::Display for ServeError {
                 write!(f, "the server could not start: {source}")?;
                 if out_of_sockets(source) {
                     f.write_str(
-                        "; the system is out of sockets or socket buffers: each blocking                          worker holds one from the start (on Windows, a loopback wake                          socket), so a smaller pool (`Workers::blocking`), fewer servers                          at once, or the reactor needs fewer",
+                        "; the system is out of sockets or socket buffers: each blocking                          worker holds one from the start (on Windows, a wake                          socket), so a smaller pool (`Workers::blocking`), fewer servers                          at once, or the reactor needs fewer",
                     )?;
                 }
                 Ok(())

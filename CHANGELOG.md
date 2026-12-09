@@ -13,6 +13,11 @@
 
 ### Changed
 
+- serve-net requires net-io 0.8.9. On Windows a worker's wake is now an AF_UNIX
+  connection that holds no port, where it was a loopback UDP socket: a default
+  blocking server held 257 of those. Reactor workers on Windows need no wake
+  socket at all. Starting a default blocking server takes about 5 ms longer
+  on Windows, as net-io measured.
 - `docs/PERFORMANCE.md` gives a measured cost for every defence that had an
   estimate: the buffer wipe is 6.3 ns per 2 KiB, the `Date` field 4 ns, a
   WebSocket `Origin` check 103 ns per upgrade, the soft connection caps 48 ns
