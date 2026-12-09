@@ -198,26 +198,22 @@ mod restart {
     /// from 127.0.0.1, and in a hand-off the incoming server takes the old
     /// one's clients while it starts, so its per-source cap needs room above
     /// the load: at the default 16 it refuses at its own cap on a slow host,
-    /// which looks like a hand-off reset. The blocking pool is 16 threads, not
+    /// which looks like a hand-off reset. The blocking pool is 64 threads, not
     /// 256: on a starved core 300 threads took 11 s to start, longer than the
-    /// clients waited in the backlog (D-100), and on Windows every blocking
-    /// worker holds a loopback wake socket from the start. Two servers per
-    /// test at 64 threads, four tests at a time, held 520 of those, twice any
-    /// other test binary, when a server start in the next binary failed with
-    /// WSAENOBUFS (D-147). A pool of 16 starts 28 threads, its hard cap with
-    /// the headroom (soft cap 12), and the per-source cap may not pass the
-    /// hard cap, so it is 24 there; four clients need at most eight across a
-    /// hand-off.
+    /// clients waited in the backlog (D-100). D-147 cut it to 16 while each
+    /// blocking worker's Windows wake held a loopback UDP port; net-io
+    /// 0.8.9's wakes hold none, and at 64 the restart tests hold no more
+    /// loopback ports than the machine's baseline (D-150).
     fn serve(handle: net_io::ListenerHandle, who: &'static str) -> serve_net::Running {
-        let (workers, per_source) = if cfg!(serve_net_blocking_tests) {
-            (serve_net::Workers::blocking(16), 24)
-        } else {
-            (serve_net::Workers::auto(), 64)
-        };
         let room = net_io::Limits::builder()
-            .max_per_source(per_source, net_io::PrefixPolicy::DEFAULT)
+            .max_per_source(64, net_io::PrefixPolicy::DEFAULT)
             .build()
             .unwrap();
+        let workers = if cfg!(serve_net_blocking_tests) {
+            serve_net::Workers::blocking(64)
+        } else {
+            serve_net::Workers::auto()
+        };
         Server::builder()
             .workers(workers)
             .listener(ListenerSpec::handed_off("web", handle).transport_limits(room))

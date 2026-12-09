@@ -40,9 +40,11 @@ On the blocking driver:
   a read to end run on real time, which is why a `ManualClock` moved forward does not reach a blocked
   read there.
 - **macOS and Windows.** A worker polls before it reads, so a wake interrupts the wait.
-- **Windows.** Each worker's wake channel holds one loopback UDP port. A test machine running many
-  servers at 256 threads can run out of ports or descriptors (error 10055); on Linux the same load shows
-  as `EMFILE`. In a test harness, limit test threads or use small pools.
+- **Windows.** Each worker's wake channel is a socket: since net-io 0.8.9 an AF_UNIX connection from
+  the process to itself, which holds no port (a loopback UDP pair only on Windows before version 1803).
+  A test machine running many servers at 256 threads can still run out of sockets or descriptors
+  (error 10055); on Linux the same load shows as `EMFILE`. In a test harness, limit test threads or use
+  small pools. On the reactor a worker needs no wake socket: its completion port wakes it.
 
 ## Restarts
 
