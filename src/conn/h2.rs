@@ -1426,7 +1426,7 @@ mod imp {
                     Phase2::Tunnel => st.ws.as_ref().map(|w| {
                         let idle = w.interval * 2 + super::super::upgraded::CLOSE_WAIT;
                         tunnel_idle = Some(tunnel_idle.map_or(idle, |t| t.max(idle)));
-                        w.timer
+                        w.wake_at()
                     }),
                 };
                 if let Some(at) = at {
@@ -1575,7 +1575,7 @@ mod imp {
                     Phase2::Sending { stall, .. } if stall <= now => Some((*id, s.phase)),
                     Phase2::Next if s.body_open && s.ex.env.deadline <= now => Some((*id, s.phase)),
                     #[cfg(feature = "ws")]
-                    Phase2::Tunnel if s.ws.as_ref().is_some_and(|w| w.timer <= now) => {
+                    Phase2::Tunnel if s.ws.as_ref().is_some_and(|w| w.wake_at() <= now) => {
                         Some((*id, s.phase))
                     }
                     _ => None,

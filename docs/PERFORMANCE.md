@@ -89,6 +89,27 @@ Met everywhere since 0.11, when the per-connection state moved behind one box (D
 sessions in a slot vector that grows by doubling, so a session stored inline cost up to twice its size. The idle trim (D-087) releases the engine, output, body, and reply buffers after a
 quiet second, on net-io 0.6.1 or later, which returns the buffer a timer callback held.
 
+## WebSocket memory and message cost (D-079, D-145)
+
+`tests/ws_idle.rs` holds 400 open WebSockets that each sent and received one message, with a counting
+allocator, and runs in CI on every platform:
+
+| | Windows | Linux (WSL2) |
+|---|---|---|
+| Heap per WebSocket just after a message | 8,060 bytes | 7,861 bytes |
+| Heap per WebSocket after a quiet second (the idle trim) | 3,916 bytes | 3,717 bytes |
+
+Up to 0.11.6 an open WebSocket kept the first figure for its whole life: ws-net's 4 KiB input buffer,
+its output, and the message copies. It now gives them back after a quiet second, as an idle HTTP
+connection does, and the test holds 5 KiB. Cost: nothing per message; the next message after a trim
+allocates the input and output buffers again (about 100 ns [est.]).
+
+A message's cost, timed by the ignored `test_message_cost_next_to_a_request` (release build, an echoed
+20-byte text message against a keep-alive GET, each a round trip on one loopback connection): 16 to
+17 us for either on Windows, and about 80 us for a message against 82 us for a request on Linux (WSL2).
+The system calls and wake-ups dominate both, and serve-net's work per message is within the noise of
+its work per request.
+
 ## Throughput against other servers (P-2 to P-4, NFR-5)
 
 The target is at least 20% above hyper 1.x with hyper-util on tokio, on plaintext keep-alive,
@@ -129,4 +150,3 @@ at full load through 0.7. NFR-5 is a 1.0 blocker (`docs/STABILITY-1.0.md`).
 | Idea I-6: a damper while refusing | measured on the overload benchmark | with P-6 |
 | P-12: the blocking driver against http-net's blocking server | needs a load generator | with the competitor runs |
 | P-13, NFR-4: idle wake-ups | needs a wake-up counter from net-io | 0.7 soak |
-| WebSocket idle memory and per-message cost (D-079) | needs a socket benchmark beside the idle test | v0.11.x pass |

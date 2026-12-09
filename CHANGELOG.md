@@ -11,6 +11,19 @@
 
 ## [Unreleased]
 
+### Changed
+
+- An open WebSocket gives its buffers back after a quiet second, as an idle
+  HTTP connection does. It kept about 8 KB of heap for its whole life; quiet,
+  it now keeps about 3.8 KB. Over HTTP/1.1 and HTTP/2 alike. The next message
+  allocates the buffers again.
+
+### Fixed
+
+- Under a wiping profile, a WebSocket's unread input was zeroed only up to its
+  length when the connection ended, and bytes already handed on could stay in
+  the spare capacity. The whole block is zeroed now before it is freed.
+
 ---
 
 ## [0.11.6] - 2026-12-08

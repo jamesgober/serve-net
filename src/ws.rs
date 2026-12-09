@@ -535,6 +535,10 @@ pub(crate) struct WsLink {
     /// A `WsSender` close waits behind queued messages; past this time the
     /// connection ends without the handshake.
     pub(crate) close_due: Option<Instant>,
+    /// The idle trim: an open link quiet for `IDLE_TRIM_AFTER` gives back
+    /// ws-net's buffers, the message copies, and the backlog, as a quiet
+    /// HTTP connection does (D-145). Armed while the link holds any.
+    pub(crate) trim_due: Option<Instant>,
 }
 
 impl WsLink {
@@ -563,6 +567,7 @@ impl WsLink {
             opened: false,
             finish: false,
             close_due: None,
+            trim_due: None,
         }
     }
 }
@@ -574,6 +579,58 @@ impl WsLink {
         let base = self.close_due.map_or(base, |due| base.min(due));
         self.partial_since
             .map_or(base, |since| base.min(since + self.message_timeout))
+    }
+
+    /// The link's next wake: its timer, or the trim if that comes first.
+    /// Only an open link with no close under way trims: a close's timer ends
+    /// the connection, so nothing may call it early.
+    pub(crate) fn wake_at(&self) -> Instant {
+        match self.trim_due {
+            Some(due) if self.may_trim() => self.timer.min(due),
+            _ => self.timer,
+        }
+    }
+
+    fn may_trim(&self) -> bool {
+        !self.finish && self.close_due.is_none() && self.conn.state() == ws_net::State::Open
+    }
+
+    /// Arms the trim if the link holds heap memory and it is not armed: once
+    /// per quiet spell, so a busy link reads the clock here once.
+    pub(crate) fn arm_trim(&mut self, now: impl FnOnce() -> Instant) {
+        if self.trim_due.is_none()
+            && (self.conn.memory_in_use() > 0
+                || self.scratch.capacity() > 0
+                || self.text.capacity() > 0
+                || self.backlog.capacity() > 0)
+        {
+            self.trim_due = Some(now() + crate::conn::IDLE_TRIM_AFTER);
+        }
+    }
+
+    /// At the link's timer: past the trim's time, and with nothing in for
+    /// `IDLE_TRIM_AFTER`, gives the buffers back (each zeroed first under a
+    /// wiping profile; ws-net zeroes its own always). Input since moves the
+    /// trim to a quiet second after it. A message part-way in keeps what it
+    /// has, and output not yet sent stays.
+    pub(crate) fn trim_if_due(&mut self, now: Instant, wipe: bool) {
+        let Some(due) = self.trim_due else {
+            return;
+        };
+        if now < due || !self.may_trim() {
+            return;
+        }
+        let quiet = self.last_input + crate::conn::IDLE_TRIM_AFTER;
+        if now < quiet {
+            self.trim_due = Some(quiet);
+            return;
+        }
+        self.trim_due = None;
+        self.clear_message(wipe, 0);
+        if self.backlog.is_empty() {
+            crate::engine::free_wiping(&mut self.backlog, wipe);
+        }
+        self.conn.release_memory();
     }
 
     /// Empties the message copies, zeroing them first under a wiping
@@ -601,8 +658,8 @@ impl WsLink {
     /// and output buffers, each zeroed first.
     pub(crate) fn release(&mut self, wipe: bool) {
         self.clear_message(wipe, 0);
+        crate::engine::free_wiping(&mut self.backlog, wipe);
         if wipe {
-            crate::engine::wipe_bytes(&mut self.backlog);
             self.conn.wipe();
         }
     }
@@ -744,6 +801,74 @@ mod tests {
         // ws-net's wipe empties its output and ends the connection.
         assert!(link.conn.output().is_empty());
         assert_eq!(link.conn.state(), ws_net::State::Closed);
+    }
+
+    #[test]
+    fn test_trim_gives_back_what_is_not_pending_once_quiet() {
+        let mut link = link();
+        let t0 = link.last_input;
+        link.arm_trim(|| t0);
+        let due = link.trim_due.unwrap();
+        assert_eq!(due, t0 + crate::conn::IDLE_TRIM_AFTER);
+        assert_eq!(link.wake_at(), due.min(link.timer));
+        link.trim_if_due(due - Duration::from_millis(1), false);
+        let held = link.conn.memory_in_use();
+        assert!(held > 0);
+        link.trim_if_due(due, false);
+        assert_eq!(link.trim_due, None);
+        // The unsent output stays; the input and the message go.
+        assert_eq!(
+            link.conn.output(),
+            &[0x81, 6, b's', b'e', b'c', b'r', b'e', b't']
+        );
+        assert!(link.conn.memory_in_use() < held);
+        let n = link.conn.output().len();
+        link.conn.advance_output(n);
+        link.arm_trim(|| due);
+        link.trim_if_due(due + crate::conn::IDLE_TRIM_AFTER, true);
+        assert_eq!(link.conn.memory_in_use(), 0);
+        assert_eq!(link.conn.state(), ws_net::State::Open);
+    }
+
+    #[test]
+    fn test_trim_waits_a_quiet_second_after_the_last_input() {
+        let mut link = link();
+        let t0 = link.last_input;
+        link.arm_trim(|| t0);
+        let due = link.trim_due.unwrap();
+        link.last_input = due;
+        link.trim_if_due(due, false);
+        assert_eq!(link.trim_due, Some(due + crate::conn::IDLE_TRIM_AFTER));
+        assert!(link.conn.memory_in_use() > 0);
+    }
+
+    #[test]
+    fn test_a_closing_link_never_wakes_or_trims_for_the_trim() {
+        let mut link = link();
+        let t0 = link.last_input;
+        link.timer = t0 + Duration::from_secs(30);
+        link.arm_trim(|| t0);
+        assert_eq!(link.wake_at(), t0 + crate::conn::IDLE_TRIM_AFTER);
+        link.finish = true;
+        assert_eq!(link.wake_at(), link.timer);
+        link.trim_if_due(t0 + Duration::from_secs(10), false);
+        assert!(link.trim_due.is_some());
+        link.finish = false;
+        link.close_due = Some(t0 + Duration::from_secs(5));
+        assert_eq!(link.wake_at(), link.timer);
+    }
+
+    #[test]
+    fn test_a_wiped_backlog_is_zeroed_past_its_length() {
+        let mut v = Vec::with_capacity(64);
+        v.extend_from_slice(b"secret bytes that a drain moved");
+        v.drain(..7);
+        let cap = v.capacity();
+        crate::engine::wipe_block(&mut v);
+        assert_eq!(v.len(), cap);
+        assert!(v.iter().all(|&b| b == 0));
+        crate::engine::free_wiping(&mut v, true);
+        assert_eq!(v.capacity(), 0);
     }
 
     #[test]

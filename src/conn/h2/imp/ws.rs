@@ -305,6 +305,9 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         if taken > 0 {
             link.conn.release(stream, taken);
         }
+        if let Some(ws) = link.streams.get_mut(&id).and_then(|s| s.ws.as_mut()) {
+            ws.arm_trim(|| io.now());
+        }
         let done = link
             .streams
             .get_mut(&id)
@@ -323,6 +326,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     pub(super) fn h2_ws_timer<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>, id: u32) {
         let after = self.h2_ws_run(io, link, id, |this, io, ws| {
             let now = io.now();
+            ws.trim_if_due(now, this.wipe);
             let due = ws.last_input + ws.interval;
             let slow = ws
                 .partial_since
