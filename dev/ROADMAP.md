@@ -197,6 +197,7 @@ net-io 0.8 and ws-net 0.10, both re-exported, so a minor version; the beta moves
 - [x] 0.11.5 (2026-12-07): a reload's new `max_in_flight` reaches `InFlightCap` (`Admit::reload`, D-141); an offload job's head copy is zeroed when dropped, and a wiping profile's reply data zeroes what it leaves when it grows (D-140).
 - [x] 0.11.6 (2026-12-08): a drain starts as soon as the door is closed, without waiting for accepting to settle (D-142); the trusted forwarded walk meets P-9, 41 ns for three entries (D-144); `dedicated_workers` documented as a seat (D-144).
 - [x] 0.11.7 (2026-12-09): an open WebSocket gives its buffers back after a quiet second, 8 KB to 3.8 KB, and a wiping profile zeroes a WebSocket's whole backlog block (D-145); the offload copy and hand-off measured and documented (D-146).
+- [ ] 0.11.8 (2026-12-09): net-io 0.8.9, whose Windows wakes hold no port, and the restart tests' pool of 64 again (D-150); every estimated defence cost measured (D-149).
 
 ## v0.12.0 - Beta
 Exit: a production site served for two weeks without a serve-net defect; no API change needed by the first real wrapper that is not already made; no API change across two beta releases; every document complete.
