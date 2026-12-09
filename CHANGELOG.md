@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+---
+
+## [0.11.6] - 2026-12-08
+
 ### Changed
 
 - `Running::drain` starts the drain as soon as the door is closed. It no
@@ -858,7 +862,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.5...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.6...HEAD
+[0.11.6]: https://github.com/jamesgober/serve-net/compare/v0.11.5...v0.11.6
 [0.11.5]: https://github.com/jamesgober/serve-net/compare/v0.11.4...v0.11.5
 [0.11.4]: https://github.com/jamesgober/serve-net/compare/v0.11.3...v0.11.4
 [0.11.3]: https://github.com/jamesgober/serve-net/compare/v0.11.2...v0.11.3

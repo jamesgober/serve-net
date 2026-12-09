@@ -195,6 +195,7 @@ net-io 0.8 and ws-net 0.10, both re-exported, so a minor version; the beta moves
 - [x] 0.11.3 (2026-12-07): HTTP/2 replies in priority order (RFC 9218): urgency, then non-incremental in stream order, then incremental taking turns; a `PRIORITY_UPDATE` reorders replies in flight, and the reply's own `priority` field outranks the client's (D-133). `tests/h2_priority.rs`.
 - [x] 0.11.4 (2026-12-07): WebSocket over HTTP/2 (RFC 8441) on h2-net 0.3.2: an extended `CONNECT` for `websocket` is upgraded on its stream with a `200`, and the stream carries the WebSocket with the same checks, calls, close, pings, and drain as over HTTP/1.1; another `:protocol` is a 501 (D-136). `tests/h2_websocket.rs`.
 - [x] 0.11.5 (2026-12-07): a reload's new `max_in_flight` reaches `InFlightCap` (`Admit::reload`, D-141); an offload job's head copy is zeroed when dropped, and a wiping profile's reply data zeroes what it leaves when it grows (D-140).
+- [ ] 0.11.6 (2026-12-08): a drain starts as soon as the door is closed, without waiting for accepting to settle (D-142); the trusted forwarded walk meets P-9, 41 ns for three entries (D-144); `dedicated_workers` documented as a seat (D-144).
 
 ## v0.12.0 - Beta
 Exit: a production site served for two weeks without a serve-net defect; no API change needed by the first real wrapper that is not already made; no API change across two beta releases; every document complete.
