@@ -6,7 +6,7 @@
 >
 > **Status:** `0.2.0`, design lock. The public API is written in `docs/API.md`; this file holds the design behind it and every decision taken to get there (section 16).
 >
-> Numbers marked **[est.]** are estimates from typical hardware behaviour. A benchmark replaces each one at `0.6.0`, and `docs/PERFORMANCE.md` then holds the measured value with method and hardware.
+> Numbers marked **[est.]** are estimates from typical hardware behaviour. A benchmark replaces each one, and `docs/PERFORMANCE.md` then holds the measured value with method and hardware. Since D-149 the design sections carry only three: the overload targets (NFR-6, P-6, T-35), which wait for the load generator, and a CGI host's process start, which is another program's cost. The decision log keeps the estimates each entry was made with.
 
 ---
 
@@ -311,7 +311,7 @@ Each requirement is numbered so it can be checked off and tested; test names ref
 | NFR-9 | Reload: new tables visible at the next checkpoint; zero connections dropped | reload test under load |
 | NFR-10 | Memory bounded by configuration; nothing grows with input | soak, counting allocator |
 | NFR-11 | A control checkpoint costs at most 2 ns when nothing changed | criterion |
-| NFR-12 | `InFlightCap` take and release at most 5 ns uncontended [est.] | criterion |
+| NFR-12 | `InFlightCap` take and release at most 5 ns uncontended (measured 2.4 ns, 2.8 ns with a profile cap in per-worker shares; a profile cap under four per worker shares one counter across workers and costs 9.2 ns, two atomic read-modify-writes, D-149) | criterion |
 | NFR-13 | No panics in library code; every error a `Result`; error enums `#[non_exhaustive]` | clippy, review |
 | NFR-14 | Linux, macOS, Windows first class on stable and MSRV; FreeBSD in CI once net-io's reactor runs there | CI |
 | NFR-15 | MSRV 1.85 (edition 2024) | CI |
@@ -319,8 +319,8 @@ Each requirement is numbered so it can be checked off and tested; test names ref
 | NFR-17 | Every deadline is tested with a manual clock | unit tests |
 | NFR-18 | 24 h soak with mixed hostile and normal peers: RSS growth under 1% after warm-up, descriptor count flat | soak job before 0.12 (the beta) |
 | NFR-19 | Opening and closing 100k connections returns the descriptor count to baseline | leak test |
-| NFR-20 | Validation of 64 listeners and 255 profiles in at most 1 ms [est.] | criterion |
-| NFR-21 | `READY=1` sent within 1 ms after the last listener starts accepting [est.] | integration test with a fake notify socket |
+| NFR-20 | Validation of 64 listeners and 255 profiles in at most 1 ms (measured 43 µs median, D-149) | criterion |
+| NFR-21 | `READY=1` sent within 1 ms after the last listener starts accepting (measured: `Bound::open`, the door and `READY=1` together, 7 µs median and 0.4 ms at worst on Linux, D-149) | integration test with a fake notify socket |
 | NFR-22 | Public types `Send` and `Sync` where that makes sense, checked at compile time | static assertions |
 | NFR-23 | Every public item documented with a runnable example | `deny(missing_docs)`, doctests |
 | NFR-24 | At most 2 system calls per keep-alive request on the reactor (one receive, one send) excluding wake-ups | syscall count |
@@ -549,11 +549,11 @@ fcgi-net maps the parameters to an HTTP-shaped request (method, target from `REQ
 
 **Families.** A family is a set of engines that produce the same request view. The HTTP family (http1, fastcgi, h2) produces `HttpRequest`; that is what makes "one normalized request regardless of ingress" a type fact. A custom family (a database wire protocol) defines its own request and reply types.
 
-**Static dispatch.** The slot is an enum with one variant per compiled-in engine plus one generic variant (`Custom(C)`, where `C = NoCustom` is uninhabited unless the owner adds a family). A `match` on a value fixed per connection is predicted by the CPU (about 1 ns [est.]); no trait objects on the hot path. An upgrade replaces the variant in place.
+**Static dispatch.** The slot is an enum with one variant per compiled-in engine plus one generic variant (`Custom(C)`, where `C = NoCustom` is uninhabited unless the owner adds a family). A `match` on a value fixed per connection is predicted by the CPU (part of the measured request, P-1, and not separable from it); no trait objects on the hot path. An upgrade replaces the variant in place.
 
-**Input.** net-io reads into its pooled `Input` buffer and calls the session with a borrowed view. Engines that own a buffer (http-net's `ServerConn`, ws-net, fcgi-net) are fed from that view and the session consumes what they took, so each byte is copied once (about 10-30 ns per KiB [est.]). Removing that copy needs an engine that parses from a caller's buffer; it is idea I-3 (section 13), measured at 0.6.
+**Input.** net-io reads into its pooled `Input` buffer and calls the session with a borrowed view. Engines that own a buffer (http-net's `ServerConn`, ws-net, fcgi-net) are fed from that view and the session consumes what they took, so each byte is copied once (about 6.5 ns per KiB, measured: idea I-3). Removing that copy needs an engine that parses from a caller's buffer; it is idea I-3 (section 13), measured at 0.6.
 
-**Request heads.** The request view borrows from the engine's buffer. Inline dispatch (the default) needs nothing more. Work that must outlive the borrow (deferred or offloaded) takes a `DetachedHead`: an owned, `Send` copy of the head bytes and spans made from pooled vectors through http-net's `copy_into` (one copy of the head, typically under 1 KiB, about 20-60 ns [est.]). The head is copied, not swapped, because the connection buffer still holds pipelined input and the body window (D-024). Bodies and WebSocket messages that outlive the call use net-io's O(1) `Input::swap` where the engine allows it.
+**Request heads.** The request view borrows from the engine's buffer. Inline dispatch (the default) needs nothing more. Work that must outlive the borrow (deferred or offloaded) takes a `DetachedHead`: an owned, `Send` copy of the head bytes and spans made from pooled vectors through http-net's `copy_into` (one copy of the head, typically under 1 KiB, about 50 ns for a browser's head, measured: D-146). The head is copied, not swapped, because the connection buffer still holds pipelined input and the body window (D-024). Bodies and WebSocket messages that outlive the call use net-io's O(1) `Input::swap` where the engine allows it.
 
 **Output.** Engines encode into an `OutBuf`: a pooled, per-worker byte buffer bounded by `max_pending_output`. The session pushes the whole reply into net-io's `Output` before returning `Step::Write` (rule 5 of 8.3). Static bodies go straight to `Output::push_static` with no copy; a full body above 4 KiB goes after the head with `respond_head_only`, so it is copied once, into net-io's pool. An `OutBuf` is zeroed on return when the profile wipes buffers.
 
@@ -611,7 +611,7 @@ serve-net uses net-io's `ControlLine` trait and `ControlState` rather than a sec
 | `Draining` | closes the door and drains with the line's deadline | close signal on every response; `DrainReport` counts |
 | `Stopping` | kills every connection | `done` for every open request with `RequestEnd::Killed` |
 
-serve-net does not hand the owner's line to net-io as it is: it hands a merged line, the owner's line plus serve-net's own drain state (D-032). The merged epoch is the sum of both epochs (each only grows), the state is the stricter of the two, the deadline the earlier. `DrainHandle::drain(deadline)` sets serve-net's half to `Draining` with that deadline and wakes every worker, so net-io drains with exactly that deadline and `Running::wait` returns its report, whatever line the owner uses (including `NoControl`, whose epoch is a constant 0, so the merged read is still one load). Two acquire loads cost about 1 ns on x86-64 [est.], inside NFR-11.
+serve-net does not hand the owner's line to net-io as it is: it hands a merged line, the owner's line plus serve-net's own drain state (D-032). The merged epoch is the sum of both epochs (each only grows), the state is the stricter of the two, the deadline the earlier. `DrainHandle::drain(deadline)` sets serve-net's half to `Draining` with that deadline and wakes every worker, so net-io drains with exactly that deadline and `Running::wait` returns its report, whatever line the owner uses (including `NoControl`, whose epoch is a constant 0, so the merged read is still one load). A checkpoint that finds nothing changed costs 0.32 ns, measured (P-8), inside NFR-11.
 
 ### 8.10 Deadlines and limits, mapped
 
@@ -648,10 +648,10 @@ On a request deadline the session writes the engine's timeout refusal (408) if n
 | `OutBuf` | per worker | grows to `max_pending_output`, shrinks to 16 KiB on return | no |
 | body buffer (`Buffer` policy) | per worker | the request's `max_body` | no |
 | detached heads | per worker | the engine's head budget | only while deferred |
-| connection record | inside the session | fixed (about 300 bytes [est.]) | yes |
+| connection record | inside the session | fixed: 1,416 bytes for the HTTP family, 64 in net-io's slot and 1,352 boxed, of which the engine 536 (D-149) | yes |
 | deferred-reply slot | one per connection that ever deferred, reused | fixed | yes, after the first deferral |
 
-`wipe_buffers` (per profile, on by default) zeroes the used length of every serve-net buffer returned to a pool and turns on http-net's request wipe, matching net-io's own default (D-021). Cost about 50-100 ns per 2 KiB [est.].
+`wipe_buffers` (per profile, on by default) zeroes the used length of every serve-net buffer returned to a pool and turns on http-net's request wipe, matching net-io's own default (D-021). Cost 6.3 ns per 2 KiB, 255 ns per 64 KiB, measured (D-149).
 
 ### 8.13 Drain, the door, and restarts
 
@@ -718,7 +718,7 @@ A single-service install has one profile (created with defaults if none is added
 
 ### 8.17 Observability
 
-`Observer` has one method per request-level event, each with an empty default body, and serve-net is generic over it, so `NoObserver` inlines to nothing. Transport events (listener opened, accepted, refused, accept errors, descriptor pressure, kills, egress denials, closes) are net-io's and go to the owner's net-io event sink, which serve-net passes through and taps for health (D-012). `Running::stats()` is always available (D-033): serve-net keeps a few request counters per worker, cache-line padded and written only by their worker with relaxed stores, summed on request, so the hot path pays one local increment per counter (about 1 ns [est.]).
+`Observer` has one method per request-level event, each with an empty default body, and serve-net is generic over it, so `NoObserver` inlines to nothing. Transport events (listener opened, accepted, refused, accept errors, descriptor pressure, kills, egress denials, closes) are net-io's and go to the owner's net-io event sink, which serve-net passes through and taps for health (D-012). `Running::stats()` is always available (D-033): serve-net keeps a few request counters per worker, cache-line padded and written only by their worker with relaxed stores, summed on request, so the hot path pays one local increment per counter (0.31 ns per event, about 1 ns for a keep-alive request's four, measured: D-149).
 
 `health()` is computed on request from: listeners accepting (net-io accept-error and listener-failed events within `accept_failure_window`), workers alive (each worker's progress counter moved since the last call, or the worker is idle), overload (refusal rate over the last interval above 0.2), and drain state.
 
@@ -745,11 +745,11 @@ A single-service install has one profile (created with defaults if none is added
 
 ### 9.2 Threats
 
-Each test is an attack test that must fail to get through. Costs are per request unless stated; [est.] until measured.
+Each test is an attack test that must fail to get through. Costs are per request unless stated, measured unless marked [est.] (D-149).
 
 | Id | Threat | Defence | Test | Cost |
 |---|---|---|---|---|
-| T-1 | Slowloris: a head sent one byte at a time | total head deadline from the first byte (from accept for the first request), never extended by input; net-io's minimum rate | `test_head_trickle_one_byte_per_second_closed_at_deadline` | one exchange deadline per request (wheel insert about 20 ns [est.]) |
+| T-1 | Slowloris: a head sent one byte at a time | total head deadline from the first byte (from accept for the first request), never extended by input; net-io's minimum rate | `test_head_trickle_one_byte_per_second_closed_at_deadline` | one exchange deadline per request (net-io's wheel: an insert 17 to 30 ns, a lazy extend 1.5 to 4.7 ns, net-io's B-8) |
 | T-2 | Slow body: a large declared body sent slowly | request deadline plus the minimum rate | `test_body_below_min_rate_closed` | one meter update per read (net-io) |
 | T-3 | Slow read: replies pile up while the client does not read | net-io write deadline and outbound minimum rate; `max_pending_output` stops input processing | `test_client_never_reads_connection_killed_after_stall` | one meter update per write (net-io) |
 | T-4 | Idle keep-alive hoarding | idle timeout; adaptive keep-alive on the blocking driver; idle connections hold no buffers on the reactor; caps | `test_idle_flood_blocking_pool_shortens_keep_alive` | none per request |
@@ -757,7 +757,7 @@ Each test is an attack test that must fail to get through. Costs are per request
 | T-6 | Pipelining flood | `max_pipelined_per_wake`, `max_pending_output` back-pressure, requests per connection | `test_10k_pipelined_requests_bounded_memory_and_fair` | none |
 | T-7 | Request smuggling through framing ambiguity | http-net refuses every ambiguous message; after any parse error one refusal and close; serve-net never re-frames or forwards | http-net's smuggling corpus run end to end through serve-net | none beyond http-net |
 | T-8 | Desync after an early response with an unread body | the connection closes after a response sent before the body was read | `test_early_reply_unread_body_closes` | none |
-| T-9 | Spoofed client address through forwarded headers | headers used only from trusted peers; right-to-left walk; first untrusted entry wins | `test_xff_from_untrusted_peer_ignored`, `test_xff_left_injection_not_used` | walk under 100 ns for 3 entries [est.] |
+| T-9 | Spoofed client address through forwarded headers | headers used only from trusted peers; right-to-left walk; first untrusted entry wins | `test_xff_from_untrusted_peer_ignored`, `test_xff_left_injection_not_used` | 41 ns for 3 entries (D-144) |
 | T-10 | Spoofed client address through PROXY | net-io accepts PROXY only from trusted peers and requires it from them; serve-net checks the listener's own list | `test_proxy_listener_untrusted_peer_closed_before_read` | once per connection |
 | T-11 | Trust list too broad | refused at build (V-4, V-5) | validation tests | none at run time |
 | T-12 | Proxy or FastCGI port reachable from the internet | refused at build unless loopback, private, or local; override needs a reason and is reported (V-1) | `test_build_proxy_listener_public_bind_refused` | none |
@@ -784,13 +784,13 @@ Each test is an attack test that must fail to get through. Costs are per request
 | T-33 | Memory growth from many connections or large replies | per-connection bounds, pooled buffers shrink on return, caps; nothing sized by input | soak (NFR-18), counting allocator | none |
 | T-34 | Information leak in refusals | fixed generic refusal bodies; no `Server` field; errors carry no request bytes | snapshot tests of every refusal's bytes | none |
 | T-35 | Log or metrics injection through client-supplied address strings | addresses parsed to `IpAddr`; observers never receive raw header bytes | review plus a test with control bytes in a forwarded header | none |
-| T-36 | Secrets left in pooled buffers | `wipe_buffers` on by default | `test_wipe_buffers_pool_holds_only_zeroes` | 50-100 ns per 2 KiB [est.] |
-| T-37 | A panicking service takes down a worker silently | `catch_service_panics` (unwind builds) or abort and restart; net-io closes a panicking session; health reports stalled workers | `test_panic_caught_500_and_done_called` | `catch_unwind` about 1-2 ns without a panic [est.] |
+| T-36 | Secrets left in pooled buffers | `wipe_buffers` on by default | `test_wipe_buffers_pool_holds_only_zeroes` | 6.3 ns per 2 KiB |
+| T-37 | A panicking service takes down a worker silently | `catch_service_panics` (unwind builds) or abort and restart; net-io closes a panicking session; health reports stalled workers | `test_panic_caught_500_and_done_called` | `catch_unwind` about 0.1 ns around a call that does not panic |
 | T-38 | Notify-socket misuse | `NOTIFY_SOCKET` read once from the environment; only fixed assignments sent, never request data | unit test of the datagram bytes | none |
 | T-39 | Hand-off socket substitution | net-io checks the sender's credentials and verifies every received socket; serve-net checks kind and name | `test_handed_off_wrong_kind_refused` | start-up only |
 | T-40 | Timer flood | one serve-net deadline per connection on net-io's wheel, bounded by the cap | wheel property test (net-io), connection test | O(1) |
-| T-41 | Cross-site WebSocket hijacking: a page on another site opens a WebSocket with the visitor's cookies (CWE-1385) | the target's `OriginPolicy`, same-origin by default, judged on the trusted authority before admission; 403, nothing switched | `origins::test_ws_cross_origin_page_is_refused_403`, `origins::test_ws_origin_is_judged_on_the_trusted_authority` | about 100 ns per upgrade [est.] |
-| T-42 | Host against the TLS server name: a client asks the TLS layer for one host and the request for another, stepping around a policy the acceptor chose by name (client certificates per host) | on a listener serve-net decrypts, a request whose `Host` differs from the handshake's server name is answered 421 before `head`; `allow_sni_mismatch(reason)` per listener; the facts reach the service through `Envelope::tls` | `test_t42_host_that_differs_from_the_tls_server_name_is_misdirected`, `test_t42_allow_sni_mismatch_serves_and_shows_both_names` | one compare of two short strings per TLS request, about 10 ns [est.] |
+| T-41 | Cross-site WebSocket hijacking: a page on another site opens a WebSocket with the visitor's cookies (CWE-1385) | the target's `OriginPolicy`, same-origin by default, judged on the trusted authority before admission; 403, nothing switched | `origins::test_ws_cross_origin_page_is_refused_403`, `origins::test_ws_origin_is_judged_on_the_trusted_authority` | 103 ns per upgrade (same-origin rule, a browser's 12 fields) |
+| T-42 | Host against the TLS server name: a client asks the TLS layer for one host and the request for another, stepping around a policy the acceptor chose by name (client certificates per host) | on a listener serve-net decrypts, a request whose `Host` differs from the handshake's server name is answered 421 before `head`; `allow_sni_mismatch(reason)` per listener; the facts reach the service through `Envelope::tls` | `test_t42_host_that_differs_from_the_tls_server_name_is_misdirected`, `test_t42_allow_sni_mismatch_serves_and_shows_both_names` | one compare of two short strings per TLS request, 4 to 5 ns |
 
 ### 9.3 Validation rules (build and reload)
 
@@ -849,7 +849,7 @@ Warnings, which do not refuse: a proxy listener with `Scheme::Http` declared and
 | P-6 | refusal cost under overload | at most 2 µs CPU per busy refusal [est.] | both |
 | P-7 | admitted p99 under 10x overload | within 2x of unloaded p99 | reactor |
 | P-8 | control checkpoint | at most 2 ns | both |
-| P-9 | trusted walk, 3-entry `X-Forwarded-For` | at most 100 ns [est.] | both |
+| P-9 | trusted walk, 3-entry `X-Forwarded-For` | at most 100 ns (met: 41 ns, D-144) | both |
 | P-10 | restart hand-off | 0 refused, 0 reset under steady load | both |
 | P-11 | reload visible | next checkpoint; 0 dropped | both |
 | P-12 | blocking driver plaintext keep-alive | at least equal to http-net `blocking::Server` with every serve-net defence on | blocking |
@@ -864,17 +864,22 @@ hyper 1.x with hyper-util (the 20% reference; configure equal timeouts, since hy
 
 | Defence | Cost |
 |---|---|
-| request deadlines | one exchange-deadline update per request on net-io's wheel (about 20 ns [est.]) |
-| minimum rates, write deadline | net-io's (under 50 ns per check [est.]) |
-| soft connection caps | two atomics per connection (5-20 ns [est.]) |
-| `InFlightCap` | under 5 ns [est.] |
-| control checkpoints (4 per request) | about 4 ns total when unchanged [est.] |
+| request deadlines | one exchange-deadline update per request on net-io's wheel: an insert 17 to 30 ns, a lazy extend 1.5 to 4.7 ns (net-io's B-8) |
+| minimum rates, write deadline | net-io's, inside its whole cost per round trip of 0.1 to 0.4 µs over a bare `std` echo, with every deadline, the rate check, the kill guard, and the gate seam (net-io's B-2); not measured alone |
+| soft connection caps | per connection, not per request: seats taken at accept, settled by the head, given back at close, one allocation included: 48 ns (62 ns with a profile cap) |
+| `InFlightCap` | 2.4 ns take and release; 2.8 ns with a profile cap in per-worker shares; 9.2 ns for a profile cap under four per worker, which shares one counter |
+| control checkpoints (4 per request) | 0.32 ns each when unchanged (P-8), about 1.3 ns per request |
 | `Checkpoint` with `NoCheckpoint` | 0 |
-| trusted walk | under 100 ns for 3 entries [est.]; 0 on direct and PROXY listeners |
-| `Date` field | under 5 ns (cached per second) [est.] |
-| `wipe_buffers` | 50-100 ns per 2 KiB [est.] |
+| trusted walk | 41 ns for 3 entries over a parsed head (D-144); 0 on direct and PROXY listeners |
+| `Date` field | 4 ns in the second the cache holds; 19 ns once a second, when it is formatted again |
+| `wipe_buffers` | 6.3 ns per 2 KiB, 47 ns per 16 KiB, 255 ns per 64 KiB |
+| `catch_service_panics` | about 0.1 ns around a service call that does not panic |
+| WebSocket `Origin` check (T-41) | 103 ns per upgrade |
+| `Host` against the TLS server name (T-42) | 4 to 5 ns per TLS request |
 | buffered replies | one copy of the body into net-io's pool unless static |
-| feeding the engine from net-io's buffer | one copy of each input byte, about 10-30 ns per KiB [est.] (idea I-3) |
+| feeding the engine from net-io's buffer | one copy of each input byte, about 6.5 ns per KiB (idea I-3, decided) |
+
+Linux figures (WSL2, one pinned core) unless stated; `docs/PERFORMANCE.md` gives both systems, the method, and the loop or benchmark behind each (D-149).
 
 A hot-path change runs the criterion benchmarks against the stored baseline; a regression over 5% blocks it.
 
@@ -1042,6 +1047,7 @@ The 0.1 plan described serve-net as a bundle of net-io, bouncer-io, and a protoc
 | D-064 | 2026-11-02 | A refusal written from `on_timeout` is flushed before the close: the session answers `Write` and closes from `on_writable`, because net-io turns a `Close` from `on_timeout` into an immediate close. serve-net maps `read_timeout` (the larger of the head and request deadlines plus 1 s), `min_rate`, `output_budget`, and `graceful_linger` to net-io for each listener; `transport_limits` still wins on `read_timeout`; `completion_queue` maps from the reactor driver on | 0.3.0 closed silently on a head, body, or reply timeout instead of answering 408 or 503, and left net-io's defaults in place of serve-net's limits; both found by real-socket tests with a manual clock. net-io's 30 s read timeout would also have cut off a profile with a longer `request_timeout` |
 | D-065 | 2026-11-02 | The items the API listed for 0.3 and 0.3.0 missed ship in 0.4.0: `ServerBuilder::transport_limits` and `clock`, `ListenerSpec::listen_options` and `transport_limits`, `HttpRequest::detach_head` and `DetachedHead`, and the observer events of D-061. An audit of `docs/API.md` against the source is now a release step | found by that audit; the release routine checked what was built, not what was promised. `DetachedHead` holds one plain copy per detach rather than pooled buffers (in the v0.9.x register) |
 | D-066 | 2026-11-02 | FastCGI (`fastcgi`, `Ingress::FastCgi`, `engine::FastCgi`, `fastcgi_descriptor_zero`), WebSocket upgrades (`HeadAction::Upgrade`, `UpgradeTarget`, `UpgradedConn`, `engine::WebSocket`), `Http1OrH2ByAlpn`, a TLS test with a real engine, and a real systemd run move from 0.4.0 to 0.5.0 | a hard external reason: fcgi-net and tls-net are scaffolds at 0.1.0 and ws-net is at its 0.2.0 design lock, so none of them can be built against; everything in 0.4 that needs only net-io is released rather than held behind them. The hooks they plug into (the engine traits, `tls`, `Notify`) are in 0.4.0 |
+| D-149 | 2026-12-09 | Every [est.] cost in the design sections is measured or given its reason. Timing loops, ignored and run by hand like the forwarded walk's and the detach's: `src/costs.rs` (the wipe, the `Date` field, `catch_unwind`, the counters, `InFlightCap`, validation, `READY=1`, the connection record), `src/conn/seat.rs` (the soft caps), `src/http.rs` (the TLS name compare and the WebSocket `Origin` check). Linux (WSL2, one pinned core) and Windows agree within 25%. Most estimates were high: the wipe is 6.3 ns per 2 KiB (50-100 estimated), a counter 0.31 ns, `catch_unwind` about 0.1 ns, the TLS name compare 4 to 5 ns, the `Date` field 4 ns; validation of 64 listeners and 255 profiles takes 43 us against NFR-20's 1 ms, and `Bound::open` with its `READY=1` 7 us against NFR-21's 1 ms. Three were low. The soft caps cost 48 ns per connection, not 5-20 ns: the seat is one `Arc` allocated at accept so the shedder can hold it (D-131), once per connection and never per request; kept. The connection record is 1,416 bytes, not about 300; idle memory meets NFR-3 with it (D-128), and what an idle connection needs of it goes to the performance pass (`dev/ROADMAP.md`). A profile `InFlightCap` under four per worker shares one counter and costs 9.2 ns against NFR-12's 5 ns: two atomic read-modify-writes are the least a counter shared between workers takes, and per-worker shares cannot hold a cap smaller than the workers, so NFR-12 holds for the per-worker paths (2.4 and 2.8 ns) and the shared case is recorded at its measured cost. Request deadlines and minimum rates are net-io's and carry net-io's figures. Left as estimates, with the reason: the overload targets (NFR-6, P-6, T-35) until the load generator runs, and a CGI host's process start, another program's cost. The decision log keeps the estimates its entries were made with | the register's [est.] row, due since 0.6; a figure nobody measured cannot be weighed against security or speed | Security: none; no run-time path changed (`SystemdNotify::to` becomes crate-visible for the test). Cost: none at run time; the loops are ignored |
 | D-148 | 2026-12-09 | D-147 did not stop the `WSAENOBUFS` at server start, and it is not the blocking driver's: the 0.11.7 release gate on Windows failed once more in `tests/streaming.rs`, on the reactor, with default features on Rust 1.85, after the restart tests' smaller pool had landed; the step passed when run again. net-io gives every worker of either driver a wake channel at start, on Windows a loopback UDP socket bound to an ephemeral port and connected to itself, and its error names the blocking driver for both. All three failures since D-134 are a server start in `tests/stream_sized.rs` or `tests/streaming.rs`, the binaries that run right after `tests/restart.rs`, whose clients make thousands of short connections. Sampled, nothing is held between tests or binaries, and the sockets a binary holds at its peak are a few hundred, far from the 16,384 dynamic ports; what Windows runs short of in that window is not visible from serve-net. The tests keep their configuration, and serve-net does not retry a failed start, which would hide the same error from a real deployment. Taken to net-io: a wake that needs no socket on Windows (a completion posted to the reactor's port, an event for the blocking driver) removes the call that fails and, in production, 257 sockets from a default blocking server and one per reactor worker. | three failures in two days, two of them release gates; the cause is outside what serve-net controls and the remedy is in net-io's wake. Security: none. Cost: none; a gate that hits it reruns the step |
 | D-147 | 2026-12-09 | The restart tests run a blocking pool of 16, not 64, under `serve_net_blocking_tests`. D-134's `WSAENOBUFS` at server start came back twice after D-134: #45's CI (windows-latest, stable) in `tests/stream_sized.rs`, and the local Windows gate in `tests/streaming.rs`, both on the blocking driver and both in the binaries that run right after `tests/restart.rs`. The check the register asks for first: socket counts sampled every half second through a whole local blocking pass found nothing held between tests or binaries (each binary's loopback UDP sockets fall as its tests end and are gone when it exits). The peak was not D-134's 260: `tests/restart.rs` held 516 in one process, eight servers at once (two per hand-off test, four tests at a time, 65 wake sockets each), while its paced clients took the host's TIME_WAIT pairs from about 400 to 1,800. 48 runs of the restart tests and the three binaries after them did not reproduce the failure, so its trigger needs the state of a whole gate, and this change lowers the pressure rather than proving a cause. A pool of 16 starts 28 threads (its hard cap with the headroom), and the per-source cap, which net-io refuses above the hard cap, is 24 there instead of 64; four clients need at most eight across a hand-off. Measured: the sampled peak fell from 516 to 116, and 8 of 8 runs of the restart tests on the blocking driver passed. The reactor runs are unchanged. | the largest socket peak in the suite, by twice, sat right before both failures. Security: none; test configuration only. Cost: none outside the tests. If the failure comes back, the next step is a wake that does not cost a socket per blocking worker, which a real blocking server on Windows pays too (257 loopback UDP sockets at the default pool of 256) and which only net-io can change |
 | D-146 | 2026-12-09 | Two pre-1.0 register items closed. (1) The offload copy is measured and stays a copy. `test_detach_cost_on_a_parsed_head` (ignored, release build) times `Family::detach` and the drop of its job copy for a browser-like GET of about 600 bytes and 12 fields: on Linux about 48 ns for the head with an empty body, 108 ns with 4 KiB, and 877 ns with 64 KiB, the body's copy and zeroing being about 60 ns and 830 ns of those; on Windows 174 ns with 4 KiB and about 1.1 us with 64 KiB (its empty-body case is slower than 4 KiB, which points at the allocator). `test_offload_hand_off_cost` (ignored) times the same keep-alive GET served on the worker and through a pool of two threads fed by a channel: the hand-off adds about 16 us per request on Windows (16 us to 32 us) and about 77 to 91 us on Linux under WSL2, where a plain round trip is already 77 us. The two thread wake-ups are the cost; the copy is at most about 7% of it at 64 KiB and under 1% at 4 KiB. A copy-free hand-over would move the connection's body buffer into the job, which needs `Family::detach` to take the request by value (an API change for custom families) and makes the connection's next body allocate again, to save under a microsecond on work that pays 16 us or more to reach the pool. Kept as a copy. The docs of `Offload` and `docs/API.md` state the measured costs and correct an old line: the job's copies have been zeroed on every profile since D-111 and D-140, not left outside the wipe. (2) D-041's question, whether idle memory comes back, was answered by D-087: an idle keep-alive connection gives its engine, output, body, and reply buffers back after a quiet second, and `tests/idle.rs` holds it to 4 KiB in CI on every platform (3.1 KB on Linux, 3.3 KB on Windows), while `tests/alloc.rs` keeps a busy connection at zero allocations per request. | the register asked for the copy to be measured and the copy-free hand-over decided, and for D-041 to be confirmed. Security: none changed; the copies are zeroed as before. Cost: none added; two ignored timing tests |

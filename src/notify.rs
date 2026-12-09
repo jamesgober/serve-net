@@ -337,7 +337,7 @@ impl SystemdNotify {
     }
 
     #[cfg(target_os = "linux")]
-    fn to(target: &str) -> Option<Self> {
+    pub(crate) fn to(target: &str) -> Option<Self> {
         use std::os::linux::net::SocketAddrExt;
         use std::os::unix::net::{SocketAddr, UnixDatagram};
         let target = match target.strip_prefix('@') {

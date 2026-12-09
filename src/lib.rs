@@ -36,6 +36,8 @@
 mod client;
 mod config;
 mod conn;
+#[cfg(test)]
+mod costs;
 pub mod engine;
 mod envelope;
 mod error;

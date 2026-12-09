@@ -4,8 +4,8 @@ What serve-net costs, measured, and where it misses a target. The targets are `d
 (NFR) and section 10 (P-1 to P-14). Every number here names its method and hardware. A target that is
 not met says why and what closes it; a missed throughput target blocks 1.0.
 
-Status at 0.8.0. The request-path and defence numbers are from the 0.6 pass; idle memory and the
-reply path are as of 0.8.0. Numbers from a development machine compare serve-net builds with each
+Status at 0.11.7. The request-path numbers are from the 0.6 pass, the defence and start-up costs
+from 2026-12-09 (D-149), and idle memory as of 0.11. Numbers from a development machine compare serve-net builds with each
 other. They are not the competitor comparison (NFR-5), which needs the reference hardware described at
 the end.
 
@@ -56,9 +56,40 @@ machine does not have; it is in the v0.11.x performance pass (`dev/ROADMAP.md`).
 |---|---|---|
 | Control checkpoint, nothing changed (P-8, NFR-11) | at most 2 ns | 0.32 ns |
 | Snapshot reader, nothing changed | | 0.30 ns |
-| Trusted walk, 3-entry `X-Forwarded-For` (P-9) | at most 100 ns [est.] | 41 ns for the walk alone over a parsed head, in a loop (61 ns in 0.11.5; `test_walk_cost_on_a_parsed_head`, run by hand). As the difference of two request benchmarks (`keep_alive_get_xff_3_entries` less `keep_alive_get_xff_header_direct`), about 85 ns in four interleaved rounds, where the same rounds gave the 0.11.5 walk about 115 ns. That difference moves by 30 ns or more between rounds on this machine. With the walk replaced by a fixed answer the two benchmarks are level, so all of it is the walk, which costs more inside a request than in a loop that keeps its branches and data hot. One entry (`keep_alive_get_xff_1_entry`) is about 25 ns cheaper than three, and a peer the listener does not trust (`keep_alive_get_xff_untrusted_peer`) costs nothing measurable. Met |
-| `InFlightCap` take and release (NFR-12) | at most 5 ns | within noise of the request without a cap |
+| Trusted walk, 3-entry `X-Forwarded-For` (P-9) | at most 100 ns | 41 ns for the walk alone over a parsed head, in a loop (61 ns in 0.11.5; `test_walk_cost_on_a_parsed_head`, run by hand). As the difference of two request benchmarks (`keep_alive_get_xff_3_entries` less `keep_alive_get_xff_header_direct`), about 85 ns in four interleaved rounds, where the same rounds gave the 0.11.5 walk about 115 ns. That difference moves by 30 ns or more between rounds on this machine. With the walk replaced by a fixed answer the two benchmarks are level, so all of it is the walk, which costs more inside a request than in a loop that keeps its branches and data hot. One entry (`keep_alive_get_xff_1_entry`) is about 25 ns cheaper than three, and a peer the listener does not trust (`keep_alive_get_xff_untrusted_peer`) costs nothing measurable. Met |
+| `InFlightCap` take and release (NFR-12) | at most 5 ns | 2.4 ns; 2.8 ns with a profile cap in per-worker shares. A profile cap under four per worker shares one counter across workers: 9.2 ns, two atomic read-modify-writes, the least a shared counter takes (D-149). Inside a request, within noise of the request without a cap |
+| Soft connection caps, per connection | 5-20 ns [est.] | 48 ns on Linux, 61 ns on Windows; with a profile cap 62 ns and 75 ns. Seats taken at accept, settled by the head, given back at close, including the seat's one allocation. Nothing per request |
+| `wipe_buffers` (T-36) | 50-100 ns per 2 KiB [est.] | 6.3 ns per 2 KiB, 47 ns per 16 KiB, 255 ns per 64 KiB; Windows the same within 5% |
+| `Date` field | under 5 ns [est.] | 4.0 ns in the second the cache holds (4.4 ns on Windows); 19 ns once a second, when the field is formatted again |
+| `catch_service_panics` (T-37) | 1-2 ns [est.] | about 0.1 ns around a call that does not panic (0.28 ns against 0.19 ns for the call alone) |
+| WebSocket `Origin` check (T-41) | about 100 ns per upgrade [est.] | 103 ns on Linux, 103 to 105 ns on Windows: the same-origin rule over a browser's 12-field upgrade |
+| `Host` against the TLS server name (T-42) | about 10 ns [est.] | 5.4 ns on Linux, 4.4 ns on Windows |
+| Request counters (`Running::stats`) | about 1 ns per counter [est.] | 0.31 ns per event, 1.0 ns for a keep-alive request's four |
 | Feeding the engine from net-io's buffer (idea I-3) | 10-30 ns per KiB [est.] | 1.7 ns for an 80-byte head, 26 ns for 4 KiB (about 6.5 ns per KiB) |
+| Request deadlines | about 20 ns [est.] | net-io's timer wheel: an insert 17 to 30 ns, a lazy extend 1.5 to 4.7 ns (net-io's `docs/PERFORMANCE.md`, B-8) |
+| Minimum rates, write deadline | under 50 ns [est.] | net-io's, not measured alone: net-io's whole cost per round trip, with every deadline, the rate check, the kill guard, and the gate seam, is 0.1 to 0.4 us over a bare `std` echo (net-io's B-2) |
+
+The rows from `wipe_buffers` to the request counters, and the soft caps, are timing loops run by hand
+(D-149), each the best of five rounds: `src/costs.rs`, `test_seat_take_and_release_cost` in
+`src/conn/seat.rs`, and `test_sni_and_origin_check_cost` in `src/http.rs`:
+
+```
+taskset -c 6 cargo test --release --all-features --lib costs:: -- --ignored --nocapture --test-threads 1
+taskset -c 6 cargo test --release --all-features --lib test_seat_take_and_release_cost -- --ignored --nocapture
+taskset -c 6 cargo test --release --all-features --lib test_sni_and_origin_check_cost -- --ignored --nocapture
+```
+
+Linux (WSL2, Rust 1.100) and Windows 11 (Rust 1.95) on the same machine, 2026-12-09.
+
+## Start-up (NFR-20, NFR-21)
+
+| Target | Measured |
+|---|---|
+| Validation of 64 listeners and 255 profiles in at most 1 ms (NFR-20) | 43 us median on Linux (best 40 us, worst 87 us in 50 builds); 44 to 66 us median on Windows. Met |
+| `READY=1` within 1 ms after the last listener accepts (NFR-21) | `Bound::open`, which opens net-io's door and then sends `READY=1`, takes 7 us median and 0.4 ms at worst in 20 starts, Linux only (systemd's protocol). The send itself, with the manager's receive, is 2.1 us. Met |
+
+`test_cost_validation_of_64_listeners_and_255_profiles` and `test_cost_ready_after_the_door_opens`
+in `src/costs.rs`, run as above.
 
 **Idea I-3, decided:** the copy into the engine is about 1% of a keep-alive GET, so a borrowed-input
 mode in http-net is not worth its API for heads. Its other claim, half the read memory per connection,
@@ -104,7 +135,9 @@ more push into net-io per reply.
 About 3.1 KB per idle keep-alive connection on Linux and 3.3 KB on Windows on the reactor (D-094,
 D-109, D-128), enforced by `tests/idle.rs` in CI with 10,000 connections at 4 KiB on every platform.
 Met everywhere since 0.11, when the per-connection state moved behind one box (D-128): net-io keeps
-sessions in a slot vector that grows by doubling, so a session stored inline cost up to twice its size. The idle trim (D-087) releases the engine, output, body, and reply buffers after a
+sessions in a slot vector that grows by doubling, so a session stored inline cost up to twice its size. The connection
+record itself is 1,416 bytes for the HTTP family: 64 in net-io's slot and 1,352 boxed, of which http-net's engine
+state is 536 (`test_cost_connection_record_size`, D-149). The idle trim (D-087) releases the engine, output, body, and reply buffers after a
 quiet second, on net-io 0.6.1 or later, which returns the buffer a timer callback held.
 
 ## WebSocket memory and message cost (D-079, D-145)

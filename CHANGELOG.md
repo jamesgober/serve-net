@@ -11,6 +11,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `docs/PERFORMANCE.md` gives a measured cost for every defence that had an
+  estimate: the buffer wipe is 6.3 ns per 2 KiB, the `Date` field 4 ns, a
+  WebSocket `Origin` check 103 ns per upgrade, the soft connection caps 48 ns
+  per connection, and `InFlightCap` 2.4 ns, or 9.2 ns for a profile cap under
+  four per worker. Validating 64 listeners and 255 profiles takes 43 us, and
+  `Bound::open` sends `READY=1` 7 us after it starts. No code path changed.
+
 ---
 
 ## [0.11.7] - 2026-12-09
