@@ -125,3 +125,83 @@ fn test_streamed_reply_reads_as_streamed() {
     assert!(got.streamed);
     assert_eq!(got.body, b"part");
 }
+
+#[test]
+fn test_every_field_goes_out_whatever_the_count() {
+    // Up to 16 fields are written from a list on the stack, more from one
+    // allocation; the largest reply is 64 fields and a `retry-after`.
+    for count in [1usize, 15, 16, 17, 40, 63] {
+        let site = serve_net::handler(move |_req, reply| {
+            reply.text(200, "ok");
+            for i in 0..count {
+                reply.header(&format!("x-f{i}"), format!("v{i}").as_bytes());
+            }
+            reply.retry_after(Duration::from_secs(7));
+        });
+        let wire = respond(&site, GET);
+        assert_eq!(wire.status, 200, "{count} fields");
+        assert_eq!(wire.body, b"ok", "{count} fields");
+        for i in 0..count {
+            let want = format!("v{i}");
+            assert_eq!(
+                wire.header(&format!("x-f{i}")),
+                Some(want.as_bytes()),
+                "field {i} of {count}"
+            );
+        }
+        assert_eq!(
+            wire.header("retry-after"),
+            Some(&b"7"[..]),
+            "{count} fields"
+        );
+        assert_eq!(
+            wire.header("content-type"),
+            Some(&b"text/plain; charset=utf-8"[..])
+        );
+    }
+}
+
+/// A service that records `Finished::replied_at` in `done`.
+struct Timed {
+    reads: bool,
+    seen: Arc<Mutex<Option<Option<std::time::Instant>>>>,
+}
+
+impl serve_net::HttpService for Timed {
+    fn call(
+        &self,
+        _req: &serve_net::HttpRequest<'_>,
+        _env: &serve_net::Envelope,
+        reply: &mut serve_net::HttpReply,
+    ) -> serve_net::Outcome {
+        reply.text(200, "ok");
+        serve_net::Outcome::Done
+    }
+    fn done(&self, _env: &serve_net::Envelope, finished: &serve_net::Finished) {
+        *self.seen.lock().unwrap() = Some(finished.replied_at);
+    }
+    fn reads_replied_at(&self) -> bool {
+        self.reads
+    }
+}
+
+#[test]
+fn test_replied_at_is_read_only_for_a_service_that_reads_it() {
+    for reads in [true, false] {
+        let seen = Arc::new(Mutex::new(None));
+        let site = Timed {
+            reads,
+            seen: Arc::clone(&seen),
+        };
+        let before = std::time::Instant::now();
+        let wire = respond(&site, GET);
+        assert_eq!(wire.status, 200);
+        let got = seen.lock().unwrap().expect("done ran");
+        if reads {
+            let at = got.expect("a reply time");
+            assert!(at >= before && at <= std::time::Instant::now());
+        } else {
+            assert_eq!(got, None, "no clock read when nothing reads it");
+        }
+    }
+}

@@ -382,6 +382,9 @@ impl<S: HttpService> HttpService for ByRef<'_, S> {
     fn done(&self, env: &Envelope, finished: &Finished) {
         self.0.done(env, finished);
     }
+    fn reads_replied_at(&self) -> bool {
+        self.0.reads_replied_at()
+    }
 }
 
 /// Builds the shared state of a one-listener server with the default hooks.

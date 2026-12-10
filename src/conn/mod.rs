@@ -286,6 +286,69 @@ enum State {
     Closed,
 }
 
+/// The pieces of the HTTP family's connection record, nested as they are, for
+/// the record-size cost loop (`costs.rs`).
+#[cfg(all(test, feature = "http1"))]
+pub(crate) fn record_pieces() -> Vec<(&'static str, usize)> {
+    use core::mem::size_of;
+    type F = crate::HttpFamily;
+    vec![
+        ("engine (boxed apart)", size_of::<<F as Family>::Engine>()),
+        ("exchange", size_of::<Exchange<F>>()),
+        ("  envelope", size_of::<Envelope>()),
+        ("  request record", size_of::<Option<Request>>()),
+        ("  reply", size_of::<crate::reply::Reply<F>>()),
+        ("    reply parts", size_of::<<F as Family>::Parts>()),
+        ("client", size_of::<ClientInfo>()),
+        ("state", size_of::<State>()),
+        ("out", size_of::<OutBuf>()),
+        ("control", size_of::<ControlState>()),
+        ("end", size_of::<Option<EndReason>>()),
+        ("instant", size_of::<Instant>()),
+        ("option instant", size_of::<Option<Instant>>()),
+    ]
+}
+
+/// The connection's engine, made from its profile when it has none (D-155).
+/// A macro, not a method, so the borrow is of the `engine` field alone; the
+/// making is out of line, so the common case is one branch.
+macro_rules! engine {
+    ($conn:ident) => {
+        match $conn.engine {
+            Some(ref mut e) => &mut **e,
+            None => $crate::conn::new_engine(
+                &mut $conn.engine,
+                &$conn.shared,
+                &$conn.tables,
+                $conn.ex.env.profile,
+            ),
+        }
+    };
+}
+#[cfg(feature = "ws")]
+pub(crate) use engine;
+
+/// Makes the connection's engine on `profile`, as the tables stand, into
+/// `slot`: at the connection's first byte, and after an idle trim or a
+/// protocol switch dropped the last one.
+#[cold]
+#[inline(never)]
+pub(crate) fn new_engine<'a, F: Family, S: Service<F>, H: Hooks>(
+    slot: &'a mut Option<Box<F::Engine>>,
+    shared: &Shared<F, S, H>,
+    tables: &Tables,
+    profile: ProfileId,
+) -> &'a mut F::Engine {
+    let engine = match tables.profiles.compiled(profile) {
+        Some(c) => shared.family.engine(&c.profile, &c.limits),
+        None => shared.family.engine(
+            &crate::config::Profile::new(profile),
+            &crate::config::Limits::new(),
+        ),
+    };
+    slot.insert(Box::new(engine))
+}
+
 /// The current request's bookkeeping.
 struct Request {
     admitted: Option<Admitted>,
@@ -335,7 +398,11 @@ pub(crate) struct Conn<F: Family, S: Service<F>, H: Hooks> {
     tables_changed: bool,
     listener: usize,
     connection: ConnectionId,
-    engine: F::Engine,
+    /// Made at the first byte that needs it (`engine!`), and dropped while
+    /// the connection is idle when the engine says a new one can stand in
+    /// for it (D-155): an idle connection, or one that switched to another
+    /// protocol, does not keep it.
+    engine: Option<Box<F::Engine>>,
     client: ClientInfo,
     /// The request in progress (one at a time on this path).
     ex: Exchange<F>,
@@ -426,22 +493,9 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             .and_then(Option::as_ref)
             .map_or(ProfileId(0), |l| l.profile);
         let compiled = tables.profiles.compiled(profile_id);
-        let (engine, wipe, lane, tag) = match compiled {
-            Some(c) => (
-                shared.family.engine(&c.profile, &c.limits),
-                c.profile.wipe_buffers,
-                c.profile.lane,
-                c.profile.tag,
-            ),
-            None => {
-                let p = crate::config::Profile::new(profile_id);
-                (
-                    shared.family.engine(&p, &crate::config::Limits::new()),
-                    true,
-                    crate::config::DEFAULT_LANE,
-                    0,
-                )
-            }
+        let (wipe, lane, tag) = match compiled {
+            Some(c) => (c.profile.wipe_buffers, c.profile.lane, c.profile.tag),
+            None => (true, crate::config::DEFAULT_LANE, 0),
         };
         let unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -476,7 +530,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             tables_changed: false,
             listener,
             connection,
-            engine,
+            engine: None,
             client,
             ex: Exchange::new(env, parts),
             state: State::AwaitHead,
@@ -695,7 +749,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         if self.state == State::Http2 {
             return self.h2_peer_closed(io);
         }
-        self.engine.feed_eof();
+        engine!(self).feed_eof();
         if matches!(
             self.state,
             State::Closing | State::Writing | State::Streaming
@@ -887,7 +941,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             },
             retry_after: None,
         };
-        self.engine.refuse(&refusal, &mut self.out);
+        engine!(self).refuse(&refusal, &mut self.out);
         self.shared.counters.count(
             worker.get(),
             Count::Refused {
@@ -1020,7 +1074,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             State::Writing => {
                 // The whole reply is with the transport: the request is done.
                 self.finish_request(RequestEnd::Replied);
-                if self.closing_after_write || !self.engine.keep_alive() {
+                if self.closing_after_write || !engine!(self).keep_alive() {
                     self.state = State::Closed;
                     self.end.get_or_insert(EndReason::ClientClose);
                     return Step::Close;
@@ -1076,7 +1130,15 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     /// idle connection does not need. Wiped buffers were zeroed when cleared.
     fn trim_idle<I: Io>(&mut self, io: &mut I) -> Step {
         self.trim_armed = false;
-        let _ = self.engine.shrink_idle();
+        // An engine with nothing buffered goes whole when a new one can stand
+        // in for it (D-155); the next byte makes another.
+        if self
+            .engine
+            .as_mut()
+            .is_some_and(|e| e.shrink_idle() && e.fresh_when_idle())
+        {
+            self.engine = None;
+        }
         self.out.shrink(0);
         self.ex.body = Vec::new();
         self.ex.reply.parts = self.shared.family.new_parts();
@@ -1095,7 +1157,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         let mut served = 0usize;
         loop {
             if consumed < input.len() {
-                let fed = self.engine.feed(&input[consumed..]);
+                let fed = engine!(self).feed(&input[consumed..]);
                 consumed += fed;
                 if fed > 0 && self.state == State::AwaitHead {
                     self.head_reads = self.head_reads.saturating_add(1);
@@ -1113,7 +1175,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                     }
                 }
             }
-            let event = match self.engine.poll() {
+            let event = match engine!(self).poll() {
                 Ok(e) => e,
                 Err(e) => {
                     self.end = Some(EndReason::ProtocolError);
@@ -1297,7 +1359,8 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 #[cfg(feature = "h2")]
                 h2_websocket: false,
             };
-            match self.engine.head() {
+            let engine: &F::Engine = engine!(self);
+            match engine.head() {
                 None => None,
                 Some(raw) => Some(match shared.family.head(raw, &cx) {
                     Err(e) => Err(e),
@@ -1311,7 +1374,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                             arrived,
                             deadline: arrived + limits.request_timeout,
                             head_reads: self.head_reads,
-                            head_len: self.engine.head_len() as u64,
+                            head_len: engine.head_len() as u64,
                             max_body: limits.max_body,
                             policy: default_policy,
                         };
@@ -1333,9 +1396,9 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             critical: compiled.is_some_and(|c| c.profile.critical),
             worker: io.worker(),
             now,
-            declared: self.engine.declared_length(),
+            declared: engine!(self).declared_length(),
         };
-        let expects = self.engine.expects_continue();
+        let expects = engine!(self).expects_continue();
         let policy = match self.ex.admit(shared, decision, default_policy, &gate) {
             Admission::Proceed(policy) => policy,
             Admission::Upgrade(target) => {
@@ -1354,7 +1417,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             }
             Admission::Kill => return Some(self.kill()),
         };
-        if expects && self.engine.send_continue(&mut self.out).is_ok() {
+        if expects && engine!(self).send_continue(&mut self.out).is_ok() {
             let _ = self.flush_partial(io);
         }
         self.ex.body.clear();
@@ -1363,7 +1426,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         io.set_phase(Phase::Receiving);
         io.set_exchange_deadline(Some(self.ex.env.deadline));
         if control == ControlState::Draining || io.draining() {
-            self.engine.close_after_reply();
+            engine!(self).close_after_reply();
         }
         None
     }
@@ -1435,7 +1498,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 .request
                 .as_ref()
                 .is_some_and(|r| matches!(r.policy, BodyPolicy::Discard { .. }));
-            match self.engine.head() {
+            match engine!(self).head() {
                 None => None,
                 // The client resolved at the head is reused: no second walk.
                 Some(raw) => match shared.family.head(raw, &cx) {
@@ -1648,7 +1711,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         let last = outcome != Outcome::More;
         let before = self.out.len();
         if let Err(e) = shared.family.respond_stream(
-            &mut self.engine,
+            engine!(self),
             &mut self.ex.reply.parts,
             false,
             last,
@@ -1671,7 +1734,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             self.reply_stream = false;
             self.state = State::Writing;
             if outcome == Outcome::Close {
-                self.engine.close_after_reply();
+                engine!(self).close_after_reply();
                 self.closing_after_write = true;
                 self.end.get_or_insert(EndReason::ServiceClosed);
             }
@@ -1732,7 +1795,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             || matches!(control, ControlState::Draining | ControlState::Shed { .. })
             || self.ex.request.as_ref().is_some_and(|r| r.discard_over);
         if close {
-            self.engine.close_after_reply();
+            engine!(self).close_after_reply();
             self.end.get_or_insert(if outcome == Outcome::Close {
                 EndReason::ServiceClosed
             } else if u64::from(self.seq) >= u64::from(k.max_requests) {
@@ -1750,7 +1813,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         let last = outcome != Outcome::More;
         let encoded = if streamed {
             shared.family.respond_stream(
-                &mut self.engine,
+                engine!(self),
                 &mut self.ex.reply.parts,
                 true,
                 last,
@@ -1758,12 +1821,9 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 &mut self.out,
             )
         } else {
-            shared.family.respond(
-                &mut self.engine,
-                &mut self.ex.reply.parts,
-                unix,
-                &mut self.out,
-            )
+            shared
+                .family
+                .respond(engine!(self), &mut self.ex.reply.parts, unix, &mut self.out)
         };
         match encoded {
             Ok(status) => {
@@ -1789,7 +1849,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 return self.refuse(io, e.kind, e.status, None, RequestEnd::Refused(e.kind));
             }
         }
-        close |= !self.engine.keep_alive();
+        close |= !engine!(self).keep_alive();
         self.closing_after_write = close;
         self.reply_stream = !last && shared.family.reply_stream(&self.ex.reply.parts);
         self.state = if self.reply_stream {
@@ -1834,7 +1894,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             status,
             retry_after,
         };
-        self.engine.refuse(&refusal, &mut self.out);
+        engine!(self).refuse(&refusal, &mut self.out);
         let draining = self.draining_now(io);
         self.count(io, Count::Refused { kind, draining });
         let n = self.out.len() as u64;
@@ -1866,7 +1926,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             status,
             retry_after,
         };
-        self.engine.refuse(&refusal, &mut self.out);
+        engine!(self).refuse(&refusal, &mut self.out);
         let draining = self.draining_now(io);
         self.count(io, Count::Refused { kind, draining });
         match kind {

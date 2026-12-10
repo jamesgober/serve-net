@@ -404,7 +404,11 @@ impl<F: Family> Exchange<F> {
             bytes_out: r.bytes_out,
             head_at: r.head_at,
             admitted_at: r.admitted_at,
-            replied_at: if end == RequestEnd::Replied {
+            // The one clock read a request, taken only when something reads
+            // it (D-154): a cached time would make a quick reply look instant.
+            replied_at: if end == RequestEnd::Replied
+                && (shared.service.reads_replied_at() || shared.observer.reads_replied_at())
+            {
                 Some(Instant::now())
             } else {
                 None

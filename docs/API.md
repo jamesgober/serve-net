@@ -1,7 +1,7 @@
 # serve-net - API Reference
 
 > Reference for every public item in `serve-net`, with signatures, behaviour, errors, costs, and examples.
-> **Current release: `0.11.10`.** This document is the contract for `0.3.0` to `1.0.0`. Each item carries the version that ships it; an item marked with a later version than the current release is specified here and not yet in the crate. Names and signatures do not change after `0.2.0` without a decision-log entry in [`../dev/PLAN.md`](../dev/PLAN.md).
+> **Current release: `0.12.0`.** This document is the contract for `0.3.0` to `1.0.0`. Each item carries the version that ships it; an item marked with a later version than the current release is specified here and not yet in the crate. Names and signatures do not change after `0.2.0` without a decision-log entry in [`../dev/PLAN.md`](../dev/PLAN.md).
 
 <sub>Copyright &copy; 2026 <strong>James Gober</strong>.</sub>
 
@@ -149,7 +149,7 @@ Every cost is a target on reference hardware. Numbers marked **[est.]** are esti
 |---|---|---|---|
 | (none) | always | the server, listeners, ingress, profiles, limits, hooks, snapshots, the engine and family traits | `0.3.0` |
 | `http1` | on | the HTTP family over http-net: `HttpService`, `HttpRequest`, `HttpReply`, `engine::Http1`, the Tier 1 functions `http` and `http_behind_proxy`, `testing` | `0.3.0` |
-| `fastcgi` | off | FastCGI over fcgi-net: `engine::FastCgi`, `fastcgi`, `Ingress::FastCgi` (implies the HTTP family types) | `0.12.0` |
+| `fastcgi` | off | FastCGI over fcgi-net: `engine::FastCgi`, `fastcgi`, `Ingress::FastCgi` (implies the HTTP family types) | `0.13.0` |
 | `ws` | off | WebSocket upgrades over ws-net: `UpgradeTarget::WebSocket`, `WebSocketTarget`, `WebSocketService`, `WebSocketConn`, `WsMessage`, `WsSendError`, the `ws_net` re-export (implies `http1`) | `0.6.0` |
 | `h2` | off | HTTP/2 over h2-net: ALPN `h2` under `EngineChoice::Http1OrH2ByAlpn`; with `ws`, WebSocket over HTTP/2 (RFC 8441) | `0.9.0`, on h2-net 0.3.1; WebSocket `0.11.4`, on h2-net 0.3.2 |
 
@@ -308,7 +308,7 @@ A FastCGI responder for Apache (`mod_fcgid`, `mod_proxy_fcgi`) or nginx (`fastcg
 
 | Grade | Tier | Version | Feature |
 |---|---|---|---|
-| P1 | 1 | `0.12.0` | `fastcgi` |
+| P1 | 1 | `0.13.0` | `fastcgi` |
 
 Errors: `ServeError::Inherited` ("descriptor 0 is not a listening socket: the process was not started by a FastCGI process manager; use FastCgiListen::Tcp or Unix"), `ServeError::Bind`, `ServeError::Config` (`PublicBind`). `DescriptorZero` and `Unix` are Unix only (mod_fcgid on Windows uses named pipes, after `1.0.0`).
 
@@ -795,7 +795,7 @@ impl ListenerSpec {
     pub fn tcp<A: ToSocketAddrs>(name: &str, addr: A) -> Self;
     pub fn unix(name: &str, path: impl Into<PathBuf>) -> Self;                     // P1, 0.4.0
     pub fn inherited(name: &str) -> Self;                                           // P1, 0.4.0
-    pub fn fastcgi_descriptor_zero(name: &str) -> Self;                             // P1, 0.12.0, Unix
+    pub fn fastcgi_descriptor_zero(name: &str) -> Self;                             // P1, 0.13.0, Unix
     pub fn handed_off(name: &str, listener: net_io::ListenerHandle) -> Self;        // P0, 0.4.0
 }
 ```
@@ -925,7 +925,7 @@ pub enum Ingress {
     DirectTls,                                  // P0, 0.4.0: the same over TLS (net-io's TLS seam)
     Proxy(ProxySource),                         // behind a reverse proxy or load balancer
     Unix(UnixPeerTrust, Option<ProxySource>),   // P1, 0.4.0: None means the local peer is the client
-    FastCgi(FastCgiIngress),                    // P1, 0.12.0, feature fastcgi
+    FastCgi(FastCgiIngress),                    // P1, 0.13.0, feature fastcgi
 }
 impl Default for Ingress;   // Direct
 ```
@@ -942,7 +942,7 @@ How clients reach a listener, and therefore where the real client comes from. Ex
 
 | Grade | Tier | Version |
 |---|---|---|
-| P0 | 2 | `0.3.0` (`Direct`, `Proxy` with forwarded headers); `0.4.0` (`DirectTls`, `Proxy` with PROXY protocol, `Unix`); `0.12.0` (`FastCgi`) |
+| P0 | 2 | `0.3.0` (`Direct`, `Proxy` with forwarded headers); `0.4.0` (`DirectTls`, `Proxy` with PROXY protocol, `Unix`); `0.13.0` (`FastCgi`) |
 
 Errors (at `build`): `ForwardedOnDirect`, `TwoClientSources`, `PublicBind`, `TrustEmpty`, `TrustWildcard`, `TrustTooBroad`, `FastCgiTrust`, `TlsOnFastCgi`, `TlsWithoutAcceptor`, `PeerCredentialsUnavailable`.
 
@@ -1048,7 +1048,7 @@ impl FastCgiIngress {
 }
 ```
 
-The FastCGI ingress options. `REMOTE_ADDR` is believed only because only trusted front ends can connect (rule `FastCgiTrust` refuses an empty list on TCP). P1, Tier 2, `0.12.0`, feature `fastcgi`.
+The FastCGI ingress options. `REMOTE_ADDR` is believed only because only trusted front ends can connect (rule `FastCgiTrust` refuses an empty list on TCP). P1, Tier 2, `0.13.0`, feature `fastcgi`.
 
 ---
 
@@ -1259,7 +1259,7 @@ The compiled, immutable table, published through a [`Snapshot`](#snapshot) so a 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EngineChoice {
     #[default] Http1,
-    FastCgi,                                       // P1, 0.12.0
+    FastCgi,                                       // P1, 0.13.0
     Http1OrH2ByAlpn,                               // P1, 0.7.0 (h2 with feature h2)
     Custom { alpn: &'static [&'static str] },      // a family given to bind_family; ALPN ids it serves
 }
@@ -1271,7 +1271,7 @@ The engine a profile's connections start with, chosen by the TLS handshake's ALP
 
 ## The HTTP family
 
-Feature `http1` (and `h2` and `fastcgi`, which produce the same types). Every HTTP ingress (direct, PROXY, forwarded headers, Unix socket, HTTP/2, and FastCGI from `0.12.0`) produces these types, so a service never depends on how requests reach it.
+Feature `http1` (and `h2` and `fastcgi`, which produce the same types). Every HTTP ingress (direct, PROXY, forwarded headers, Unix socket, HTTP/2, and FastCGI from `0.13.0`) produces these types, so a service never depends on how requests reach it.
 
 ### `HttpService`
 
@@ -1293,6 +1293,8 @@ pub trait HttpService: Send + Sync {
     fn done(&self, env: &Envelope, finished: &Finished) {
         let _ = (env, finished);
     }
+
+    fn reads_replied_at(&self) -> bool { true }                     // 0.12.0
 }
 ```
 
@@ -1448,7 +1450,7 @@ pub enum HttpBody<'a> {
 impl<'a> HttpBody<'a> { pub fn bytes(&self) -> &'a [u8]; }
 ```
 
-The request a service answers. The same type for HTTP/1.1, HTTP/2, and FastCGI (`0.12.0`). P0, Tier 1, `0.3.0`.
+The request a service answers. The same type for HTTP/1.1, HTTP/2, and FastCGI (`0.13.0`). P0, Tier 1, `0.3.0`.
 
 ```rust
 let reply = serve_net::testing::respond(
@@ -1628,7 +1630,7 @@ pub struct Finished {
     pub bytes_out: u64,                   // the reply as handed to net-io
     pub head_at: Instant,
     pub admitted_at: Option<Instant>,
-    pub replied_at: Option<Instant>,
+    pub replied_at: Option<Instant>,      // None unless the service or the observer reads it (0.12.0)
     pub head_reads: u16,                  // P2, 0.4.0: reads it took to complete the head
 }
 
@@ -1638,6 +1640,8 @@ pub enum RequestEnd { Replied, Refused(RefusalKind), Shed, Denied, TimedOut, Pee
 ```
 
 What happened to a request, given to `done` and `Observer::request_finished`. `Dropped` means a `ReplyToken` was dropped without `complete`. `head_reads` is a cheap tool signal: a browser sends its head in one or two reads, a slowloris tool in many (idea I-4). P0, Tier 2, `0.3.0`.
+
+`replied_at` is the one clock read of a request (about 20 ns on Linux). From `0.12.0` serve-net takes it only when the service's or the observer's `reads_replied_at` is `true`, which is the default; `handler` and `NoObserver` say `false`, because they never read it. A service or observer that reads `replied_at` and returns `false` sees `None`.
 
 ### `WorkClass`
 
@@ -2124,11 +2128,12 @@ pub trait Observer: Send + Sync + 'static {
     fn public_bind(&self, listener: &str, reason: &'static str) {}
     fn notify_failed(&self, error: &io::Error) {}                   // 0.4.0
     fn service_misdeclared(&self, env: &Envelope, took: Duration) {}
+    fn reads_replied_at(&self) -> bool { true }                     // 0.12.0
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoObserver;
-impl Observer for NoObserver;
+impl Observer for NoObserver;                                       // reads_replied_at: false
 ```
 
 Request-level events for logs, metrics, and detection. Every method has an empty default, and serve-net is generic over the observer, so `NoObserver` compiles to nothing and a real observer is one static call per event. Events carry ids, enums, and numbers, never request bytes. Transport events (accepted, refused at accept, accept errors, kills, egress denials, closes with net-io's reason) belong to net-io and go to the owner's [event sink](#serverbuilder-hooks). An observer runs on worker threads: it copies what it needs and returns. P0, Tier 3, `0.3.0`.
@@ -2536,6 +2541,7 @@ pub trait Engine: Send + 'static {
     fn remaining_input(&self) -> &[u8];                        // after an upgrade
     fn reset(&mut self);                                       // reuse from a pool for a new connection
     fn shrink_idle(&mut self) -> bool { false }                // release memory while idle
+    fn fresh_when_idle(&self) -> bool { false }                // a new engine can stand in once shrunk (0.12.0)
 }
 
 #[non_exhaustive]
@@ -2548,6 +2554,8 @@ pub enum EngineProgress { Idle, Head, Body, AwaitingReply, WritingReply, Upgrade
 ```
 
 A sans-IO protocol engine: bytes in, events out; replies in, bytes out. `EngineEvent::Head` carries no value: the head is read with `head()`, so the event's borrow of the engine ends before serve-net reads it (D-036). serve-net does every read and write: it feeds the engine from net-io's input buffer, polls until `NeedInput` (or `AwaitingReply`, `Upgraded`, `Closed`), and writes what the engine encoded. `progress` drives the deadlines (`Head` starts the head deadline, `Body` the body under the request deadline). The shape follows http-net's `ServerConn`, ws-net's `Connection`, and fcgi-net's responder, which all feed and poll. P0, Tier 3, `0.3.0`.
+
+The connection makes its engine at the first byte that needs one, not at accept, and drops it when the connection switches to another protocol. While the connection is idle, an engine that `shrink_idle` emptied and whose `fresh_when_idle` is `true` is dropped as well, and the next byte makes a new one with `Family::engine` from the profile as the tables then stand. `fresh_when_idle` says the engine holds nothing such a new one would not, its `requests_served` aside; serve-net's HTTP/1.1 engine returns `true`. The default, `false`, keeps an engine for the connection's life, as before. `0.12.0`.
 
 ### `EngineError`, `Refusal`, `RefusalKind`
 
@@ -2646,6 +2654,7 @@ pub trait Service<F: Family>: Send + Sync {
     fn call(&self, request: &F::Request<'_>, env: &Envelope, reply: &mut Reply<F>) -> Outcome;
     fn upgraded(&self, env: &Envelope, conn: UpgradedConn) { let _ = (env, conn); }      // 0.6.0
     fn done(&self, env: &Envelope, finished: &Finished) { let _ = (env, finished); }
+    fn reads_replied_at(&self) -> bool { true }                                       // 0.12.0
 }
 impl<S: HttpService> Service<HttpFamily> for S;
 ```

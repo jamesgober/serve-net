@@ -132,13 +132,26 @@ pub trait Observer: Send + Sync + 'static {
     /// A service bug serve-net answered for it: `Deferred` without a token,
     /// a lane set after `head`, a reply that could not be encoded.
     fn service_error(&self, env: &Envelope, what: &'static str) {}
+    /// Whether `request_finished` reads [`Finished::replied_at`]. serve-net
+    /// reads the clock for it only when the observer or the service does
+    /// (one clock read a request, about 20 ns on Linux); otherwise it is
+    /// `None`. The default, `true`, keeps it.
+    ///
+    /// [`Finished::replied_at`]: crate::Finished::replied_at
+    fn reads_replied_at(&self) -> bool {
+        true
+    }
 }
 
 /// The observer that observes nothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoObserver;
 
-impl Observer for NoObserver {}
+impl Observer for NoObserver {
+    fn reads_replied_at(&self) -> bool {
+        false
+    }
+}
 
 /// The bundle of hook types a builder carries.
 pub trait Hooks: Send + Sync + 'static {

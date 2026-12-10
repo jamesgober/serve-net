@@ -201,7 +201,10 @@ net-io 0.8 and ws-net 0.10, both re-exported, so a minor version; the beta moves
 - [x] 0.11.9 (2026-12-10): net-io 0.8.10, whose reactor TLS fixes let the two reactor wss push tests run in CI again (D-152); the soak checks live heap against NFR-18's 1% and covers streamed replies, uploads, and a reserve (D-151).
 - [x] 0.11.8 (2026-12-09): net-io 0.8.9, whose Windows wakes hold no port, and the restart tests' pool of 64 again (D-150); every estimated defence cost measured (D-149).
 
-## v0.12.0 - Beta
+## v0.12.0 - Request path and idle record
+- [x] 0.12.0 (2026-12-10): serve-net's own work per request about 119 ns against NFR-1's 150 ns (D-154); an idle connection drops its engine, 528 bytes less per idle connection (D-155); the beta moves to 0.13.0 (D-156).
+
+## v0.13.0 - Beta
 Exit: a production site served for two weeks without a serve-net defect; no API change needed by the first real wrapper that is not already made; no API change across two beta releases; every document complete.
 - Moved from 0.8 (D-112), with 0.8's reasons. When fcgi-net is published: FastCGI on Linux and macOS first (`fastcgi`, `FastCgiListen`, `FastCgiIngress`, `Ingress::FastCgi`, `engine::FastCgi`, `ListenerSpec::fastcgi_descriptor_zero`, T-19, the `fastcgi_mapping` fuzz target, the T-19 attack test, `mod_proxy_fcgi`, nginx `fastcgi_pass`, `mod_fcgid` descriptor 0). Windows waits for the decision on a Windows FastCGI deployment.
 - Moved from 0.8 (D-112): a real application wrapper built on serve-net's hooks.
@@ -223,7 +226,7 @@ h2-net reached 0.3, so HTTP/2 comes before 1.0 as a minor version.
 - [x] Priority signals (RFC 9218) used by the order replies are written in (0.11.3, D-133).
 - [x] WebSocket over HTTP/2 (RFC 8441), on h2-net 0.3.2's extended `CONNECT` (0.11.4, D-136).
 
-## v0.12.x - Pre-1.0 polish (before any 1.0 release candidate)
+## v0.13.x - Pre-1.0 polish (before any 1.0 release candidate)
 James's standing rule (2026-10-29): "make sure to go back and fix any issues / perf tune / etc before we get close to release." Nothing accepted during the 0.x series becomes final silently: each item below is fixed, measured, or written into the 1.0 readiness note for James with the reason it stays.
 
 Exit: every item in the register below is closed or carried into `docs/STABILITY-1.0.md` (the 1.0 readiness note) with a reason and a cost; the performance pass and the security and edge-case review are recorded; no `-rc` tag before this exit.
@@ -240,10 +243,10 @@ Exit: every item in the register below is closed or carried into `docs/STABILITY
 | Closed in 0.7: the restart test `test_i9_kill_before_the_new_server_starts` failed once on Linux at load 500 because it stopped its clients 300 ms after the kill, before any request begun after the kill had finished | the 0.7.0 gate on net-io 0.6.2 | the I-9 tests now run until a request begun after the kill is served, up to 30 s, then check the same guarantees |
 | Closed in 0.11.x (D-151): NFR-18's "RSS growth under 1% after warm-up" is not what `compare soak` checks (it fails at 25% over the baseline), and RSS cannot answer it on a shared host: on net-io 0.6.2 the hourly mean rose from about 18.5 to 19.3 MiB (4%) while on 0.6.1 the same mix fell from 15.2 to 8.7 MiB, so the kernel's and the allocator's page handling dominate a 1% bound (D-101) | the 0.7.0 soak | the soak's server counts live heap with a counting allocator (`/heap`), and a run of two hours or more fails on 1% growth from the mean of minutes 10 to 60 to the mean of the last hour; RSS stays a coarse bound. A 2.5 h Linux run on net-io 0.8.9 grew 0.026% (16,955,658 to 16,960,048 bytes) over 109,585,242 requests |
 | Closed in 0.7: the soak's 540 MB under concurrent 256 KiB replies was net-io 0.6.0's buffer-budget defect; on net-io 0.6.1 the same mix holds 15 MB | the 0.7 soak | the static-body copy into the reply buffer stays a performance item |
-| serve-net's own work per keep-alive request is 172 ns against NFR-1's 150 ns | D-081 | profile on a Linux host with `perf` (the replied-at clock read, the reply build and encode, the second head view, the counters); meet the target or record why not |
+| Closed in 0.12.0 (D-154): serve-net's own work per keep-alive request was 172 ns against NFR-1's 150 ns | D-081 | about 119 ns, measured in one binary against 0.11.10 (191 to 207 ns): the replied-at clock read only when something reads it, the head view inline without a store-forwarding stall, `Host` read on demand, and reply fields from a list on the stack |
 | NFR-5 and the overload targets are not measured | D-081 | run PLAN section 10.2 on reference hardware before 1.0; a missed 20% target blocks 1.0 |
 | Closed in 0.11.x (D-149): every [est.] cost in `dev/PLAN.md` | PLAN section 9 and the threat table | measured by timing loops run by hand (`src/costs.rs`, the seat and `http.rs` loops) or given net-io's figures; `docs/PERFORMANCE.md` has each. Left as estimates: the overload targets (NFR-6, P-6, T-35), which wait for the load generator in the NFR-5 row, and a CGI host's process start, another program's cost |
-| The connection record is 1,416 bytes for the HTTP family (64 in net-io's slot, 1,352 boxed, of which the engine 536), not the 300 PLAN estimated | D-149 | idle memory meets NFR-3 with it (3.1 KB on Linux, D-128); in the performance pass (item 2), see what an idle connection must keep of it, and box or drop the rest |
+| The connection record: 1,416 bytes for the HTTP family in 0.11 (64 in net-io's slot, 1,352 boxed, of which the engine 536), not the 300 PLAN estimated | D-149, D-155 | 0.12.0 boxes the engine apart and drops it while idle: 824 boxed, 2,616 bytes per idle connection on Linux against 3,144. Next: the exchange (504 bytes), dead while idle too, once the deferral generation, the gate tag, and the TLS facts live on the connection, so a recreated exchange can never reuse a generation (D-155) |
 | Closed in 0.11.x (D-146): the engine keeps its buffer between keep-alive requests; idle memory returned only through the reactor's per-worker pools | D-041 | answered by D-087's idle trim: a connection quiet for a second gives its engine, output, body, and reply buffers back, `tests/idle.rs` holds an idle connection to 4 KiB in CI on every platform, and `tests/alloc.rs` keeps a busy one at zero allocations per request |
 | With no soft cap configured, the blocking pool's soft cap is the pool minus its headroom (224 of 256) | D-044 | confirm the default with a measured overload run (NFR-6), or change it |
 | Closed in 0.11.x (D-143): the per-source connection cap behind a front end | D-046, D-053 | applied per listener since 0.4 (net-io 0.4); `test_loopback_mixed_server_keeps_per_source_cap_on_direct_listener` holds a direct listener to 16 per address while a proxied listener on the same server takes 20 from one peer, in every gate and CI run |
@@ -290,7 +293,7 @@ Exit: every item in the register below is closed or carried into `docs/STABILITY
 **3. Re-run the security and edge-case review.** Every threat T-1 to T-40 re-tested against the release candidate's code, every validation rule V-1 to V-26, the fuzz targets with a long run on an out-of-repository corpus, the loom models, the leak test at 100k connections (NFR-19), and an adversarial review of every hook seam; findings fixed test first.
 
 ## v1.0.0 - Stable
-- Release candidates (`1.0.0-rc.N`) only after the v0.12.x polish exit, with no API change across two of them.
+- Release candidates (`1.0.0-rc.N`) only after the v0.13.x polish exit, with no API change across two of them.
 - API frozen until 2.0; the full audit (API, docs, tests, benchmarks, security) recorded in `docs/STABILITY-1.0.md`; `dev/DIRECTIVES.md` definition of done item 10 satisfied. James decides the release.
 
 ## After 1.0

@@ -13,6 +13,31 @@
 
 ---
 
+## [0.12.0] - 2026-12-10
+
+### Added
+
+- `Engine::fresh_when_idle`, default `false`: an engine that returns `true`
+  is dropped while its connection is idle and made again at the next byte.
+  serve-net's HTTP/1.1 engine returns `true`.
+- `reads_replied_at` on `Service`, `HttpService`, and `Observer`, default
+  `true`. When neither the service nor the observer reads
+  `Finished::replied_at`, serve-net skips the clock read for it and leaves it
+  `None`. `handler` and `NoObserver` return `false`.
+
+### Changed
+
+- serve-net's own work per keep-alive request is about 119 ns, down from
+  about 200 ns measured the same way for 0.11.10.
+- An idle connection does not keep its HTTP engine: about 2.6 KB per idle
+  connection on Linux, down from 3.1 KB. A connection makes its engine at the
+  first byte instead of at accept, and drops it after a WebSocket switch.
+- `HttpHead::authority` reads the request's `Host` when it is called.
+- A reply with more than 16 fields takes one allocation to write its head.
+- The beta milestone moves to 0.13.0.
+
+---
+
 ## [0.11.10] - 2026-12-10
 
 ### Added
@@ -940,7 +965,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.10...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/jamesgober/serve-net/compare/v0.11.10...v0.12.0
 [0.11.10]: https://github.com/jamesgober/serve-net/compare/v0.11.9...v0.11.10
 [0.11.9]: https://github.com/jamesgober/serve-net/compare/v0.11.8...v0.11.9
 [0.11.8]: https://github.com/jamesgober/serve-net/compare/v0.11.7...v0.11.8

@@ -72,6 +72,14 @@ pub trait Engine: Send + 'static {
     fn shrink_idle(&mut self) -> bool {
         false
     }
+    /// Whether an engine that [`shrink_idle`](Engine::shrink_idle) just
+    /// emptied holds nothing a new one from [`Family::engine`] would not
+    /// (its count of replies aside). serve-net then frees the engine while
+    /// the connection is idle and makes another at the next byte, so an idle
+    /// connection does not keep it. The default, `false`, keeps it.
+    fn fresh_when_idle(&self) -> bool {
+        false
+    }
 }
 
 /// What an engine reports.
@@ -613,6 +621,13 @@ pub trait Service<F: Family>: Send + Sync {
     /// Exactly once per request that reached `head`.
     fn done(&self, env: &Envelope, finished: &Finished) {
         let _ = (env, finished);
+    }
+    /// Whether `done` reads [`Finished::replied_at`]. serve-net reads the
+    /// clock for it only when the service or the observer does (one clock
+    /// read a request, about 20 ns on Linux); otherwise it is `None`. The
+    /// default, `true`, keeps it.
+    fn reads_replied_at(&self) -> bool {
+        true
     }
 }
 
