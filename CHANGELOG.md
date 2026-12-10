@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+---
+
+## [0.11.8] - 2026-12-09
+
 ### Changed
 
 - serve-net requires net-io 0.8.9. On Windows a worker's wake is now an AF_UNIX
@@ -899,7 +903,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.7...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.8...HEAD
+[0.11.8]: https://github.com/jamesgober/serve-net/compare/v0.11.7...v0.11.8
 [0.11.7]: https://github.com/jamesgober/serve-net/compare/v0.11.6...v0.11.7
 [0.11.6]: https://github.com/jamesgober/serve-net/compare/v0.11.5...v0.11.6
 [0.11.5]: https://github.com/jamesgober/serve-net/compare/v0.11.4...v0.11.5
