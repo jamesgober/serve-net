@@ -959,6 +959,94 @@ fn test_loopback_handed_off_socket_of_the_wrong_kind_is_refused() {
     );
 }
 
+/// D-153: a bind that fails in net-io gives the handed-off socket back, still
+/// listening, and the next attempt serves on its port.
+#[test]
+fn test_loopback_failed_bind_gives_back_the_handed_off_socket() {
+    use serve_net::{ListenerSpec, ServeError, Server};
+    let (old, addr, handle) = released();
+    let _ = old.shutdown(std::time::Instant::now());
+    let first = start();
+    let taken = first.local_addr().unwrap();
+    let failed = Server::builder()
+        .listener(ListenerSpec::handed_off("web", handle))
+        .listener(ListenerSpec::tcp("taken", taken))
+        .build()
+        .unwrap()
+        .bind_or_give_back(serve_net::handler(|_req, reply| {
+            reply.text(200, "x");
+        }))
+        .unwrap_err();
+    assert!(
+        matches!(&failed.error, ServeError::Bind { listener, .. } if listener == "taken"),
+        "{failed}"
+    );
+    let mut adopted = failed.adopted;
+    assert_eq!(adopted.len(), 1);
+    let (name, handle) = adopted.pop().unwrap();
+    assert_eq!(name, "web");
+    let server = Server::builder()
+        .listener(ListenerSpec::handed_off("web", handle))
+        .serve(serve_net::handler(|_req, reply| {
+            reply.text(200, "second try");
+        }))
+        .unwrap();
+    assert_eq!(server.local_addr(), Some(addr));
+    let mut c = connect(addr);
+    let a = exchange(&mut c, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(a.ends_with("second try"), "{a}");
+    let _ = server.drain(Duration::from_secs(2));
+    let _ = first.drain(Duration::from_secs(2));
+}
+
+/// D-153: a socket refused before net-io sees it comes back too.
+#[test]
+fn test_loopback_handed_off_socket_of_the_wrong_kind_comes_back() {
+    use serve_net::{Ingress, ListenerSpec, ServeError, Server, UnixPeerTrust};
+    let (_old, addr, handle) = released();
+    let failed = Server::builder()
+        .listener(
+            ListenerSpec::handed_off("web", handle)
+                .ingress(Ingress::Unix(UnixPeerTrust::AnyLocalPeer, None)),
+        )
+        .build()
+        .unwrap()
+        .bind_or_give_back(serve_net::handler(|_req, reply| {
+            reply.text(200, "x");
+        }))
+        .unwrap_err();
+    assert!(
+        matches!(&failed.error, ServeError::HandOff { listener, .. } if listener == "web"),
+        "{failed}"
+    );
+    assert_eq!(failed.adopted.len(), 1);
+    assert_eq!(failed.adopted[0].0, "web");
+    assert_eq!(
+        failed.adopted[0].1.local(),
+        &net_io::Endpoint::Ip(addr),
+        "the same socket"
+    );
+}
+
+/// D-153: a refused configuration gives the socket back from
+/// `build_or_give_back`, and `StartFailed` reads as its error.
+#[test]
+fn test_loopback_refused_configuration_gives_back_the_socket() {
+    use serve_net::{ListenerSpec, ServeError, Server};
+    let (_old, _addr, handle) = released();
+    let failed = Server::builder()
+        .listener(ListenerSpec::handed_off("web", handle))
+        .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
+        .build_or_give_back()
+        .unwrap_err();
+    assert!(matches!(failed.error, ServeError::Config(_)), "{failed}");
+    assert_eq!(failed.to_string(), failed.error.to_string());
+    assert_eq!(failed.adopted.len(), 1);
+    assert_eq!(failed.adopted[0].0, "web");
+    let error: ServeError = failed.into();
+    assert!(matches!(error, ServeError::Config(_)));
+}
+
 #[test]
 fn test_loopback_inherited_without_systemd_uses_the_fallback() {
     use serve_net::{ListenerSpec, Server};
@@ -1623,18 +1711,21 @@ fn test_loopback_handed_off_public_socket_behind_a_proxy_is_refused() {
     let behind = || Ingress::Proxy(ProxySource::forwarded_for(TrustedProxies::loopback()));
     let (old, _addr, handle) = released_on("0.0.0.0:0");
     let _ = old.shutdown(std::time::Instant::now());
-    let err = Server::builder()
+    let failed = Server::builder()
         .listener(ListenerSpec::handed_off("web", handle).ingress(behind()))
-        .serve(serve_net::handler(|_req, reply| {
+        .build()
+        .unwrap()
+        .bind_or_give_back(serve_net::handler(|_req, reply| {
             reply.text(200, "x");
         }))
         .unwrap_err();
     assert!(
-        matches!(&err, serve_net::ServeError::Config(e) if e.has(RuleId::PublicBind)),
-        "{err}"
+        matches!(&failed.error, serve_net::ServeError::Config(e) if e.has(RuleId::PublicBind)),
+        "{failed}"
     );
-    let (old, _addr, handle) = released_on("0.0.0.0:0");
-    let _ = old.shutdown(std::time::Instant::now());
+    // Refused before net-io saw it, the socket comes back (D-153) and serves
+    // once the override is given.
+    let (_, handle) = failed.adopted.into_iter().next().unwrap();
     let server = Server::builder()
         .listener(
             ListenerSpec::handed_off("web", handle)

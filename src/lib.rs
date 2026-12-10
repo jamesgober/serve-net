@@ -71,7 +71,9 @@ pub use config::{
     UnixPeerTrust, UnknownClient, Workers,
 };
 pub use envelope::{Envelope, RequestSeq};
-pub use error::{ConfigError, ConfigErrors, ConfigWarning, EndReason, RuleId, ServeError, Subject};
+pub use error::{
+    ConfigError, ConfigErrors, ConfigWarning, EndReason, RuleId, ServeError, StartFailed, Subject,
+};
 pub use health::{Health, HealthIssue, ListenerInfo, ListenerState};
 pub use hooks::{
     Admit, Admitted, Checkpoint, CheckpointAt, DefaultHooks, Dispatch, HookSet, Hooks, InFlightCap,

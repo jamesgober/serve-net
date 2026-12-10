@@ -455,6 +455,45 @@ impl From<ConfigErrors> for ServeError {
     }
 }
 
+/// A start that failed, with the sockets it was given back: from
+/// [`ServerBuilder::build_or_give_back`](crate::ServerBuilder::build_or_give_back),
+/// [`Built::bind_or_give_back`](crate::Built::bind_or_give_back), and
+/// [`Built::bind_family_or_give_back`](crate::Built::bind_family_or_give_back).
+///
+/// Every socket passed in with [`ListenerSpec::handed_off`](crate::ListenerSpec::handed_off)
+/// or inherited from systemd for a listener comes back still listening, with
+/// its listener's name, in listener order, ready for `handed_off` again or for
+/// another owner. An adopted Unix socket keeps its file. Dropping a handle
+/// closes its socket. It displays as its error and is transparent to
+/// [`source`](std::error::Error::source).
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct StartFailed {
+    /// Why the start failed.
+    pub error: ServeError,
+    /// Each passed socket with the name of the listener it was given to.
+    pub adopted: Vec<(String, net_io::ListenerHandle)>,
+}
+
+impl fmt::Display for StartFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for StartFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.error)
+    }
+}
+
+impl From<StartFailed> for ServeError {
+    /// The error alone; the sockets close.
+    fn from(failed: StartFailed) -> Self {
+        failed.error
+    }
+}
+
 /// Why a connection ended. Every connection ends with exactly one reason.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

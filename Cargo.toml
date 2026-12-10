@@ -64,7 +64,7 @@ h2 = ["http1", "dep:h2-net"]
 [dependencies]
 # First-party crates at published versions only (dev/PLAN.md section 3.2).
 # net-io: the transport (required).
-net-io = "0.8.10"
+net-io = "0.8.11"
 http-net = { version = "0.10", default-features = false, optional = true }
 ws-net = { version = "0.10", default-features = false, optional = true }
 h2-net = { version = "0.3.2", default-features = false, optional = true }

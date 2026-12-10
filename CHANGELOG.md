@@ -11,6 +11,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ServerBuilder::build_or_give_back`, `Built::bind_or_give_back`, and
+  `Built::bind_family_or_give_back`: when a start fails, every socket passed
+  in with `ListenerSpec::handed_off` or inherited from systemd comes back
+  still listening, in a `StartFailed` beside the error, instead of being
+  closed. A supervisor can try again or keep the old process serving. The
+  existing `build`, `bind`, and `bind_family` are unchanged.
+
+### Changed
+
+- serve-net requires net-io 0.8.11.
+- A passed socket behind a proxy on a public address is refused before
+  net-io starts the server's workers, where it was refused just after; the
+  door was closed either way.
+
 ---
 
 ## [0.11.9] - 2026-12-10
