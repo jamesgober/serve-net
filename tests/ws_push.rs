@@ -372,7 +372,6 @@ fn test_ws_pushes_go_out_while_the_client_sends() {
 }
 
 #[test]
-#[ignore = "waits on a net-io fix for TLS on the reactor; run by hand"]
 fn test_wss_pushes_go_out_while_the_client_sends() {
     check(true, Workers::auto());
 }
@@ -393,7 +392,6 @@ fn test_ws_big_pushes_go_out_while_the_client_sends() {
 }
 
 #[test]
-#[ignore = "waits on a net-io fix for TLS on the reactor; run by hand"]
 fn test_wss_big_pushes_go_out_while_the_client_sends() {
     check_big(true, Workers::auto());
 }
