@@ -11,8 +11,19 @@
 
 ## [Unreleased]
 
+---
+
+## [0.11.9] - 2026-12-10
+
 ### Fixed
 
+- serve-net requires net-io 0.8.10, which fixes two faults in TLS on the
+  reactor. A WebSocket over TLS could be closed as `TlsFailed` when a record
+  arrived while a push was being sent; the record now waits for the send.
+  Input already buffered, such as decrypted TLS records, is handed to the
+  connection in a loop, where it took one level of the worker's stack per
+  record. The two tests of TLS WebSocket pushes on the reactor run in CI
+  again.
 - The `HttpFamily` docs and `docs/API.md` still called HTTP/2 a later
   addition; it ships behind the `h2` feature. `docs/API.md` also named 0.7.1
   as the current release.
@@ -909,7 +920,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.8...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.9...HEAD
+[0.11.9]: https://github.com/jamesgober/serve-net/compare/v0.11.8...v0.11.9
 [0.11.8]: https://github.com/jamesgober/serve-net/compare/v0.11.7...v0.11.8
 [0.11.7]: https://github.com/jamesgober/serve-net/compare/v0.11.6...v0.11.7
 [0.11.6]: https://github.com/jamesgober/serve-net/compare/v0.11.5...v0.11.6
