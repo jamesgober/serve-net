@@ -16,8 +16,8 @@ use h2_net::frame::{self, Decoded, Frame, StreamId};
 use h2_net::hpack::{Decoder, Encoder, HeaderField, HeaderList};
 use serve_net::{
     ConnectionId, EndReason, EngineChoice, Envelope, HeadAction, HttpHead, HttpReply, HttpRequest,
-    HttpService, Ingress, ListenerSpec, Observer, Outcome, Profile, ProfileId, ReplyToken, Scheme,
-    Server,
+    HttpService, Ingress, ListenerSpec, Observer, Offload, OffloadJob, OffloadPool, Outcome,
+    Profile, ProfileId, ReplyToken, Scheme, Server, WorkClass, Workers,
 };
 use tls_net::{Alpn, ClientSession, Event, KeySource, TlsClient, TlsServer, TrustAnchors};
 
@@ -685,4 +685,152 @@ fn test_prior_knowledge_needs_a_trusted_proxy() {
         err.has(serve_net::RuleId::PriorKnowledgeWithoutProxy),
         "{err}"
     );
+}
+
+/// A pool of named threads behind `Offload`: a call's thread name says where
+/// it ran.
+struct NamedPool(std::sync::mpsc::SyncSender<OffloadJob>);
+
+impl OffloadPool for NamedPool {
+    fn try_submit(&self, _class: WorkClass, job: OffloadJob) -> Result<(), OffloadJob> {
+        self.0.try_send(job).map_err(|e| match e {
+            std::sync::mpsc::TrySendError::Full(job)
+            | std::sync::mpsc::TrySendError::Disconnected(job) => job,
+        })
+    }
+}
+
+fn named_pool(threads: usize) -> Offload<NamedPool> {
+    let (jobs, waiting) = std::sync::mpsc::sync_channel::<OffloadJob>(64);
+    let waiting = Arc::new(Mutex::new(waiting));
+    for _ in 0..threads {
+        let waiting = Arc::clone(&waiting);
+        std::thread::Builder::new()
+            .name("offload-pool".into())
+            .spawn(move || {
+                loop {
+                    let job = waiting.lock().unwrap().recv();
+                    match job {
+                        Ok(job) => job.run(),
+                        Err(_) => return,
+                    }
+                }
+            })
+            .unwrap();
+    }
+    Offload::new(NamedPool(jobs))
+}
+
+/// A slow service, `Io` or `Cpu`: `/wait` holds its call until released,
+/// anything else answers with the thread it ran on and the body's length.
+#[derive(Clone)]
+struct Slow<const IO: bool> {
+    release: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    entered: Arc<AtomicU32>,
+}
+
+impl<const IO: bool> HttpService for Slow<IO> {
+    const WORK: WorkClass = if IO { WorkClass::Io } else { WorkClass::Cpu };
+
+    fn call(&self, req: &HttpRequest<'_>, _env: &Envelope, reply: &mut HttpReply) -> Outcome {
+        let thread = std::thread::current().name().unwrap_or("").to_owned();
+        if req.path() == "/wait" {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }
+        reply.text(200, &format!("{thread} {}", req.body_bytes().len()));
+        Outcome::Done
+    }
+}
+
+/// One reactor worker, so every connection shares the thread a call on it
+/// would block.
+fn serve_slow<const IO: bool>(service: Slow<IO>) -> serve_net::Running {
+    let acceptor = TlsServer::builder()
+        .certificate(SITE_PEM, KeySource::Pem(SITE_KEY))
+        .unwrap()
+        .alpn(&[Alpn::H2, Alpn::HTTP_1_1])
+        .build()
+        .unwrap();
+    Server::builder()
+        .listener(ListenerSpec::tcp("secure", "127.0.0.1:0").ingress(Ingress::DirectTls))
+        .profile(Profile::new(ProfileId(0)).engine(EngineChoice::Http1OrH2ByAlpn))
+        .workers(Workers::reactor(1))
+        .tls(acceptor)
+        .dispatch(named_pool(2))
+        .serve(service)
+        .unwrap()
+}
+
+/// An `Io` or `Cpu` service over HTTP/2 runs on the offload pool, with its
+/// body; one held on the pool delays neither another stream of its
+/// connection nor another connection on the same worker.
+fn offloaded_over_h2<const IO: bool>() {
+    let (release, released) = std::sync::mpsc::channel();
+    let service = Slow::<IO> {
+        release: Arc::new(Mutex::new(released)),
+        entered: Arc::new(AtomicU32::new(0)),
+    };
+    let server = serve_slow(service.clone());
+    let addr = server.local_addr().unwrap();
+    let mut c = H2::connect(addr);
+    c.request(1, "GET", "/wait", &[], true);
+    for _ in 0..500 {
+        if service.entered.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(service.entered.load(Ordering::SeqCst), 1, "never called");
+    // Stream 3 on the same connection, with a body, while stream 1 is held.
+    c.request(3, "POST", "/now", &[("content-length", "5")], false);
+    c.frame(&Frame::Data {
+        stream: StreamId::new(3).unwrap(),
+        end_stream: true,
+        data: b"hello",
+        padding: None,
+    });
+    assert!(
+        c.until(|c| c.finished(3)),
+        "a held call delayed another stream"
+    );
+    assert_eq!(c.answers[&3].status, Some(200));
+    assert_eq!(
+        String::from_utf8_lossy(&c.answers[&3].body),
+        "offload-pool 5"
+    );
+    assert!(!c.finished(1));
+    // Another connection on the same (only) worker.
+    let mut d = H2::connect(addr);
+    d.request(1, "GET", "/now", &[], true);
+    assert!(
+        d.until(|d| d.finished(1)),
+        "a held call delayed another connection"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&d.answers[&1].body),
+        "offload-pool 0"
+    );
+    release.send(()).unwrap();
+    assert!(c.until(|c| c.finished(1)));
+    assert_eq!(c.answers[&1].status, Some(200));
+    assert_eq!(
+        String::from_utf8_lossy(&c.answers[&1].body),
+        "offload-pool 0"
+    );
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+#[test]
+fn test_h2_io_service_runs_on_the_offload_pool() {
+    offloaded_over_h2::<true>();
+}
+
+#[test]
+fn test_h2_cpu_service_runs_on_the_offload_pool() {
+    offloaded_over_h2::<false>();
 }
