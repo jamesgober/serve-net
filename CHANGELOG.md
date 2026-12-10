@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+---
+
+## [0.11.10] - 2026-12-10
+
 ### Added
 
 - `ServerBuilder::build_or_give_back`, `Built::bind_or_give_back`, and
@@ -936,7 +940,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.9...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.10...HEAD
+[0.11.10]: https://github.com/jamesgober/serve-net/compare/v0.11.9...v0.11.10
 [0.11.9]: https://github.com/jamesgober/serve-net/compare/v0.11.8...v0.11.9
 [0.11.8]: https://github.com/jamesgober/serve-net/compare/v0.11.7...v0.11.8
 [0.11.7]: https://github.com/jamesgober/serve-net/compare/v0.11.6...v0.11.7
