@@ -13,6 +13,17 @@
 
 ---
 
+## [0.12.3] - 2026-12-10
+
+### Fixed
+
+- Over HTTP/2, including h2c, `Offload` ran an `Io` or `Cpu` service on the
+  reactor worker instead of sending it to the pool, so one slow call held
+  every connection on that worker. Calls over HTTP/2 now go to the pool as
+  they do over HTTP/1.1.
+
+---
+
 ## [0.12.2] - 2026-12-10
 
 ### Fixed
@@ -1008,7 +1019,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.2...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.3...HEAD
+[0.12.3]: https://github.com/jamesgober/serve-net/compare/v0.12.2...v0.12.3
 [0.12.2]: https://github.com/jamesgober/serve-net/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/jamesgober/serve-net/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/jamesgober/serve-net/compare/v0.11.10...v0.12.0

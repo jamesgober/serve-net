@@ -381,7 +381,11 @@ mod imp {
                     (self.connection, self.client, self.accepted_at),
                     &self.tls,
                 );
-                Exchange::new(env, shared.family.new_parts())
+                let mut ex = Exchange::new(env, shared.family.new_parts());
+                // A stream's call goes to the offload pool as an HTTP/1.1
+                // request's does (D-161).
+                ex.reply.job.clone_from(&self.job);
+                ex
             });
             let decided = {
                 let listener = tables.listeners.get(self.listener).and_then(Option::as_ref);
