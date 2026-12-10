@@ -150,8 +150,10 @@ impl Limits {
         self
     }
 
-    /// The server-wide soft connection cap. Default: the blocking worker count,
-    /// or 10,000 on the reactor.
+    /// The server-wide soft connection cap. Default: three quarters of the
+    /// blocking pool (192 of 256 threads), or 10,000 on the reactor. On the
+    /// blocking driver a configured cap gets a third more threads, for the
+    /// busy refusals.
     #[must_use]
     pub const fn max_connections(mut self, n: u32) -> Self {
         self.max_connections = Some(n);
@@ -159,7 +161,8 @@ impl Limits {
     }
 
     /// How far net-io's hard cap sits above the soft cap. Default one eighth
-    /// of the soft cap, at least 16.
+    /// of the soft cap on the reactor and a third on the blocking driver, at
+    /// least 16.
     #[must_use]
     pub const fn hard_cap_headroom(mut self, n: u32) -> Self {
         self.hard_cap_headroom = Some(n);
@@ -217,6 +220,17 @@ impl Limits {
         match self.hard_cap_headroom {
             Some(n) => n,
             None => (soft / 8).max(16),
+        }
+    }
+
+    /// The same on the blocking driver, where the headroom is threads that
+    /// write busy refusals: a third of the soft cap keeps a full soft cap at
+    /// three quarters of the pool, under the pressure close (D-157).
+    #[must_use]
+    pub(crate) fn blocking_headroom_for(&self, soft: u32) -> u32 {
+        match self.hard_cap_headroom {
+            Some(n) => n,
+            None => soft.div_ceil(3).max(16),
         }
     }
 }
@@ -340,6 +354,10 @@ mod tests {
         assert_eq!(l.headroom_for(80), 16);
         assert_eq!(l.headroom_for(10_000), 1250);
         assert_eq!(l.hard_cap_headroom(3).headroom_for(10_000), 3);
+        assert_eq!(l.blocking_headroom_for(192), 64);
+        assert_eq!(l.blocking_headroom_for(1_000), 334);
+        assert_eq!(l.blocking_headroom_for(12), 16);
+        assert_eq!(l.hard_cap_headroom(3).blocking_headroom_for(1_000), 3);
     }
 
     #[test]

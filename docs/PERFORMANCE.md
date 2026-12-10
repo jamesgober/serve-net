@@ -205,11 +205,37 @@ copy of a static body into the output buffer are the first two items of the pre-
 pass. The pinned run on the development host waits for a quiet window: other work held the machine
 at full load through 0.7. NFR-5 is a 1.0 blocker (`docs/STABILITY-1.0.md`).
 
+## Overload on the blocking pool (NFR-6, T-24)
+
+`compare overload` (in `compare/`, not part of the crate) runs the blocking pool at its default size,
+256 threads, with a service that takes 2 ms. Every client is a keep-alive connection that asks once
+every 10 ms. The unloaded phase runs 100 clients; the overload phase runs ten clients per seat, each
+retrying 100 ms after a refusal without honouring `Retry-After`, the worst case for the server. Each
+phase measures 10 s after a 2 s warm-up. The server runs on 8 pinned CPUs and the generator on 24
+others, Linux under WSL2, three runs. "Seats lost" counts admitted connections closed by the
+pressure close (every reply closes once 90% of the pool is busy).
+
+| Soft cap | Unloaded p99 | Admitted p99 at 10x | Resets at 10x | Seats lost | Requests answered |
+|---|---|---|---|---|---|
+| 224 of 256 (0.12.0) | 2.25 to 2.31 ms | 3.82 to 23.46 ms | 3% to 4% of attempts | about 40,000 a run | about 283,000 |
+| 192 of 256 (from 0.12.1) | 2.37 to 2.41 ms | 2.39 to 2.53 ms | 1 in three runs | none | about 228,000 |
+| 248 of 256 (headroom 8, one run) | 2.42 ms | 8.04 ms | 10% | about 200,000 | about 408,000 |
+
+At 224 seats a full soft cap is 87.5% of the pool, so a few busy refusals going out pass 90%, every
+reply closes, and the clients that had seats compete with the flood again: the admitted p99 met
+NFR-6's 2x in two runs of three, by under 10%, and was 10x in the third. At 192 seats the refusals
+have a quarter of the pool, and the admitted p99 stays within 5% of the unloaded one. Fewer requests
+are answered because fewer clients hold seats; the rest get the 503.
+
+Server CPU per flood connection, most of them refused, with the seats held: about 4 to 8 us of user
+time and 60 us of system time on this machine. The system time is the kernel's connection set-up and
+tear-down and the hand-off to a thread; the canned 503 is a small part of the user time.
+
 ## Not measured yet
 
 | Target | Why | When |
 |---|---|---|
-| P-6, P-7, NFR-6: refusal cost and admitted p99 under 10x overload | needs the load generator above | with the competitor runs |
+| P-6, P-7, NFR-6 on the reactor: request refusal cost and admitted p99 under 10x overload | the overload tool's clients are a thread each, which cannot offer ten times a reactor's capacity from one machine; it needs an open-loop generator | with the competitor runs |
 | Idea I-6: a damper while refusing | measured on the overload benchmark | with P-6 |
 | P-12: the blocking driver against http-net's blocking server | needs a load generator | with the competitor runs |
 | P-13, NFR-4: idle wake-ups | needs a wake-up counter from net-io | 0.7 soak |

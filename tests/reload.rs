@@ -141,9 +141,19 @@ fn test_reload_adds_and_removes_listeners() {
         .reload(config(vec![ListenerSpec::tcp("two", b)]))
         .unwrap();
     assert_eq!(summary.removed, ["one"]);
-    assert!(
-        TcpStream::connect(a).is_err(),
-        "the removed port still accepts"
+    // The server accepts nothing more on the removed listener. The port
+    // itself may answer: another process can bind it once it is free, and
+    // on Windows WSL forwards a Linux program's loopback port, so a Linux
+    // test on the same port number answers a connect made here.
+    let accepted = server.stats().transport.accepted;
+    if let Ok(s) = TcpStream::connect(a) {
+        drop(s);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(
+        server.stats().transport.accepted,
+        accepted,
+        "the removed listener still accepts"
     );
     assert!(exchange(&mut connect(b), GET).starts_with("HTTP/1.1 200"));
     assert_eq!(server.listeners().len(), 1);

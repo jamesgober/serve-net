@@ -13,6 +13,31 @@
 
 ---
 
+## [0.12.1] - 2026-12-10
+
+### Changed
+
+- On the blocking pool the default soft connection cap is three quarters of
+  the pool: 192 of 256 threads, down from 224. A configured
+  `max_connections` gets a third more threads, up from an eighth, for the
+  busy refusals. At ten times more clients than seats, the clients already
+  served keep their connections and their p99 stays within 5% of the
+  unloaded p99; at 224 a few refusals pushed the pool past the point where
+  every reply closes, and the p99 reached 1.7 to 10 times. An explicit
+  `hard_cap_headroom` is kept as given; the reactor is unchanged.
+- `health` gives the same answer however often it is called. A worker is
+  stalled when one service call has gone on for at least a second with
+  nothing counted, and a second caller does not restart that time.
+  Overload is the share of busy refusals over at least 20 arrivals, where
+  arrivals include connections refused at a full cap, and a silent
+  connection closed to make room no longer counts as a refusal.
+
+### Fixed
+
+- The README said FastCGI was planned for 0.12.0; it is planned for 0.13.0.
+
+---
+
 ## [0.12.0] - 2026-12-10
 
 ### Added
@@ -965,7 +990,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/jamesgober/serve-net/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/jamesgober/serve-net/compare/v0.11.10...v0.12.0
 [0.11.10]: https://github.com/jamesgober/serve-net/compare/v0.11.9...v0.11.10
 [0.11.9]: https://github.com/jamesgober/serve-net/compare/v0.11.8...v0.11.9

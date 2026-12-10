@@ -1009,9 +1009,13 @@ const MIN_COMPLETIONS: u32 = 4;
 /// On the blocking driver every open connection holds a thread, and net-io
 /// refuses at accept once every thread is busy, so the busy refusal can only
 /// be written when the pool covers the soft cap plus its headroom (D-043,
-/// D-044). On the reactor with no cap asked for, both caps fit the
-/// descriptors the process has, so a low limit lowers the soft cap with the
-/// hard one instead of leaving clients to be reset (D-108).
+/// D-044). There the soft cap is three quarters of the pool by default, and
+/// a configured cap gets a third more threads: a full soft cap with refusals
+/// going out then stays under the pressure close (90% of the pool busy), so
+/// the clients it holds keep their connections under overload (D-157). On
+/// the reactor with no cap asked for, both caps fit the descriptors the
+/// process has, so a low limit lowers the soft cap with the hard one instead
+/// of leaving clients to be reset (D-108).
 pub(crate) fn connection_caps(
     limits: &Limits,
     workers: &Workers,
@@ -1026,10 +1030,19 @@ pub(crate) fn connection_caps(
     };
     let soft = limits.max_connections.unwrap_or_else(|| {
         // A small pool keeps most of its threads for clients.
-        pool.saturating_sub(limits.headroom_for(pool).min(pool / 4))
-            .max(1)
+        let kept = if blocking && limits.hard_cap_headroom.is_none() {
+            pool / 4
+        } else {
+            limits.headroom_for(pool).min(pool / 4)
+        };
+        pool.saturating_sub(kept).max(1)
     });
-    let mut hard = soft.saturating_add(limits.headroom_for(soft));
+    let headroom = if blocking {
+        limits.blocking_headroom_for(soft)
+    } else {
+        limits.headroom_for(soft)
+    };
+    let mut hard = soft.saturating_add(headroom);
     if !blocking && limits.max_connections.is_none() {
         // The room itself, as net-io would pick it: 10,000 by default.
         hard = pool;
@@ -1480,5 +1493,41 @@ mod tests {
             connection_caps(&Limits::new(), &pool, Some(256)),
             connection_caps(&Limits::new(), &pool, None)
         );
+    }
+
+    /// The blocking pool keeps a quarter of its threads for refusals, so a
+    /// full soft cap stays under the pressure close (D-157).
+    #[test]
+    fn test_blocking_soft_cap_is_three_quarters_of_the_pool() {
+        let none = Limits::new();
+        assert_eq!(
+            connection_caps(&none, &Workers::blocking(256), None),
+            (192, 256, 256)
+        );
+        assert_eq!(
+            connection_caps(&none, &Workers::blocking(32), None),
+            (24, 40, 40)
+        );
+        let asked = Limits::new().max_connections(1_000);
+        assert_eq!(
+            connection_caps(&asked, &Workers::blocking(256), None),
+            (1_000, 1_334, 1_334)
+        );
+        // An explicit headroom is kept, as before.
+        let explicit = Limits::new().hard_cap_headroom(32);
+        assert_eq!(
+            connection_caps(&explicit, &Workers::blocking(256), None),
+            (224, 256, 256)
+        );
+        for (soft, _, threads) in [
+            connection_caps(&none, &Workers::blocking(256), None),
+            connection_caps(&none, &Workers::blocking(1_000), None),
+            connection_caps(&asked, &Workers::blocking(16), None),
+        ] {
+            assert!(
+                f64::from(soft) / f64::from(threads) <= 0.75,
+                "{soft} of {threads} threads"
+            );
+        }
     }
 }

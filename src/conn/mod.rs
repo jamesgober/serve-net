@@ -1930,7 +1930,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         let draining = self.draining_now(io);
         self.count(io, Count::Refused { kind, draining });
         match kind {
-            RefusalKind::Busy => self.count(io, Count::Shed),
+            RefusalKind::Busy => self.count(io, Count::ShedBeforeRequest),
             RefusalKind::HeadTimeout => self.count(io, Count::TimedOut),
             _ => {}
         }

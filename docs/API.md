@@ -1,7 +1,7 @@
 # serve-net - API Reference
 
 > Reference for every public item in `serve-net`, with signatures, behaviour, errors, costs, and examples.
-> **Current release: `0.12.0`.** This document is the contract for `0.3.0` to `1.0.0`. Each item carries the version that ships it; an item marked with a later version than the current release is specified here and not yet in the crate. Names and signatures do not change after `0.2.0` without a decision-log entry in [`../dev/PLAN.md`](../dev/PLAN.md).
+> **Current release: `0.12.1`.** This document is the contract for `0.3.0` to `1.0.0`. Each item carries the version that ships it; an item marked with a later version than the current release is specified here and not yet in the crate. Names and signatures do not change after `0.2.0` without a decision-log entry in [`../dev/PLAN.md`](../dev/PLAN.md).
 
 <sub>Copyright &copy; 2026 <strong>James Gober</strong>.</sub>
 
@@ -1799,7 +1799,7 @@ impl Limits {
     pub const fn max_pending_output(self, bytes: u32) -> Self;        // default 256 KiB
     pub const fn max_deferred_per_worker(self, n: u32) -> Self;       // default 4,096
     pub const fn max_connections(self, n: u32) -> Self;               // soft cap, server-wide
-    pub const fn hard_cap_headroom(self, n: u32) -> Self;             // default max_connections / 8, at least 16
+    pub const fn hard_cap_headroom(self, n: u32) -> Self;             // default max_connections / 8 (reactor) or / 3 (blocking), at least 16
     pub const fn silent_grace(self, grace: Option<Duration>) -> Self; // 0.11.1: default Some(1 s); None never sheds; at least 10 ms
     pub const fn linger(self, total: Duration, bytes: u32) -> Self;   // default 2 s, 64 KiB
     pub const fn engine_limits(self, limits: http_net::Limits) -> Self;   // feature http1
@@ -1825,7 +1825,7 @@ serve-net's budgets: the request-level ones it enforces itself and the transport
 | `linger` | net-io's graceful linger | a reset destroying the last reply |
 | `engine_limits` | http-net (start line, header bytes and count, field line, trailers) | oversized heads |
 
-**Connection caps.** Three soft caps are checked in order when a connection opens: global (`Limits::max_connections`, default: the blocking pool less its headroom, or 8,750 on the reactor, under a hard cap of 10,000 or what the process's descriptors allow, with the soft cap lowered under it on a low limit), per listener (`ListenerSpec::max_connections`), and per profile (`Budget::max_connections`). When one is full, the new connection first sheds the oldest connection under that cap that has not sent a full request head and was accepted more than `silent_grace` ago (0.11.1): that connection is closed (`EndReason::ShedSilent`, counted in `Stats::shed` and `Stats::shed_silent`) and the new one is served. A connection that sent a full head (a request in progress, a reply going out, a WebSocket, an HTTP/2 connection after its first stream, a keep-alive connection between requests) is never shed. Only when no connection qualifies does the first full cap answer with the busy refusal (503, `Retry-After` with jitter, close) without reading the request. net-io's hard cap is set `hard_cap_headroom` above the global soft cap; beyond it net-io resets connections without involving serve-net, so a flood large enough to pass the headroom costs one reset per connection. Cost: two atomics per connection [est. 5-20 ns]; with shedding (0.11.1), one allocation of 88 bytes and one uncontended lock at accept, one compare-and-swap at the first head, and, only when a cap is full, a scan of at most 64 entries per worker.
+**Connection caps.** Three soft caps are checked in order when a connection opens: global (`Limits::max_connections`, default: three quarters of the blocking pool, or 8,750 on the reactor, under a hard cap of 10,000 or what the process's descriptors allow, with the soft cap lowered under it on a low limit), per listener (`ListenerSpec::max_connections`), and per profile (`Budget::max_connections`). When one is full, the new connection first sheds the oldest connection under that cap that has not sent a full request head and was accepted more than `silent_grace` ago (0.11.1): that connection is closed (`EndReason::ShedSilent`, counted in `Stats::shed` and `Stats::shed_silent`) and the new one is served. A connection that sent a full head (a request in progress, a reply going out, a WebSocket, an HTTP/2 connection after its first stream, a keep-alive connection between requests) is never shed. Only when no connection qualifies does the first full cap answer with the busy refusal (503, `Retry-After` with jitter, close) without reading the request. net-io's hard cap is set `hard_cap_headroom` above the global soft cap; beyond it net-io resets connections without involving serve-net, so a flood large enough to pass the headroom costs one reset per connection. Cost: two atomics per connection [est. 5-20 ns]; with shedding (0.11.1), one allocation of 88 bytes and one uncontended lock at accept, one compare-and-swap at the first head, and, only when a cap is full, a scan of at most 64 entries per worker.
 
 P0, Tier 2, `0.3.0`.
 
@@ -1913,7 +1913,7 @@ assert_eq!(small.count(), Some(32));
 | write stall | 30 s plus 256 B/s over 10 s | 10 s | none | none | 60 s (`send_timeout`, between writes) |
 | header bytes, count | 16 KiB, 100 (http-net) | same | about 400 KB, 100 | 32 fields | 8 KiB per line, 4 buffers |
 | body | 1 MiB | 1 MiB | none | per extractor | 1 MiB |
-| connections | blocking: 224 of 256 threads; reactor: 8,750 of 10,000 | 64 | none | 25,000 per worker | `worker_connections` |
+| connections | blocking: 192 of 256 threads; reactor: 8,750 of 10,000 | 64 | none | 25,000 per worker | `worker_connections` |
 | drain deadline | 30 s | none (waits) | the caller's | 30 s | `worker_shutdown_timeout`, unset |
 | lingering close | 2 s, 64 KiB | 1 s, 256 KiB | none | 1 s | 30 s total, 5 s per read |
 | accept backlog | 1,024 | OS default | the caller's | 1,024 | 511 on Linux |
@@ -2278,7 +2278,7 @@ pub enum HealthIssue {
 impl Health { pub fn is_ok(&self) -> bool; }
 ```
 
-Computed on call from: listeners accepting (net-io's accept-error events within `accept_failure_window`), workers alive (each worker's progress counter moved since the last call, or the worker is idle), overload (refusals above 20% over the last interval), and the drain state. `Failing` when no listener accepts or every worker is stalled; `Degraded` for any other issue. P1, Tier 1, `0.3.0`.
+Computed on call from: listeners accepting (net-io's accept-error events within `accept_failure_window`), workers alive (a worker is stalled when one service call has gone on with nothing counted for at least a second, timed from when `health` first saw it, so neither the polling rate nor a second caller changes the answer), overload (busy refusals above 20% of arrivals, requests plus connections refused at a full cap before their first request, weighed over at least 20 arrivals since the last weighing), and the drain state. `Failing` when no listener accepts or every worker is stalled; `Degraded` for any other issue. P1, Tier 1, `0.3.0`.
 
 ```rust,no_run
 # let server = serve_net::http("127.0.0.1:0", |_req, reply| { reply.text(200, "ok"); })?;
