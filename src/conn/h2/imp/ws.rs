@@ -20,7 +20,7 @@ use h2_net::ErrorCode;
 use h2_net::frame::StreamId;
 
 use super::super::super::upgraded::{CLOSE_WAIT, SenderClose};
-use super::super::super::{Conn, Io};
+use super::super::super::{Conn, Io, ex};
 use super::{H2Link, H2Stream, Phase2};
 use crate::engine::{Family, RefusalKind, Service};
 use crate::error::EndReason;
@@ -402,13 +402,13 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     ) -> Option<After> {
         let st = link.streams.get_mut(&id)?;
         let mut ws = st.ws.take()?;
-        core::mem::swap(&mut self.ex, &mut st.ex);
+        core::mem::swap(ex!(self), &mut st.ex);
         let saved = self.end.take();
         let r = catch_unwind(AssertUnwindSafe(|| f(self, io, &mut ws)));
         // The end the steps recorded is the stream's: the connection goes on.
         let _: Option<EndReason> = core::mem::replace(&mut self.end, saved);
         if let Some(st) = link.streams.get_mut(&id) {
-            core::mem::swap(&mut self.ex, &mut st.ex);
+            core::mem::swap(ex!(self), &mut st.ex);
             st.ws = Some(ws);
         }
         match r {

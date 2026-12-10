@@ -480,6 +480,39 @@ fn test_h2_deferred_reply_arrives_while_other_streams_are_served() {
 }
 
 #[test]
+fn test_h2_deferred_streams_are_woken_by_their_own_completion() {
+    // Every stream's deferral has its own generation on the connection, so
+    // a completion wakes the stream it belongs to and no other: eight
+    // streams deferred at once, completed from the last to the first.
+    let site = Site::default();
+    let server = serve(site.clone(), Ends::default());
+    let mut c = H2::connect(server.local_addr().unwrap());
+    let ids: Vec<u32> = (0..8).map(|i| 1 + 2 * i).collect();
+    for &id in &ids {
+        c.request(id, "GET", "/defer", &[], true);
+    }
+    for _ in 0..500 {
+        if site.tokens.lock().unwrap().len() == ids.len() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut tokens: Vec<ReplyToken> = site.tokens.lock().unwrap().drain(..).collect();
+    assert_eq!(tokens.len(), ids.len());
+    // The service is called in stream order.
+    for &id in ids.iter().rev() {
+        tokens.pop().unwrap().complete().unwrap();
+        assert!(
+            c.until(|c| c.finished(id)),
+            "stream {id} waited for its reply"
+        );
+        assert_eq!(c.answers[&id].status, Some(200));
+        assert_eq!(String::from_utf8_lossy(&c.answers[&id].body), "late");
+    }
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+#[test]
 fn test_h2_rapid_reset_ends_the_connection_as_abuse() {
     let ends = Ends::default();
     let server = serve(Site::default(), ends.clone());
