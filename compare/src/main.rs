@@ -12,6 +12,7 @@
 //! cargo run --release -- table [server cpus] [load threads]   every row, a markdown table
 //! cargo run --release -- server serve-net 127.0.0.1:9000 [workers]
 //! cargo run --release -- load 127.0.0.1:9000 256 1 5          connections, depth (0: churn), seconds
+//! cargo run --release -- overload [server cpus]                the blocking pool at 10x its seats
 //! ```
 //!
 //! On Linux, `table 0-15 8` pins each server to CPUs 0-15 with `taskset`;
@@ -25,6 +26,8 @@ use std::time::{Duration, Instant};
 
 use mio::net::TcpStream;
 use mio::{Events, Interest, Poll, Token};
+
+mod overload;
 
 const STACKS: &[&str] = &["serve-net", "hyper"];
 
@@ -117,6 +120,12 @@ fn main() {
             // A second port lets two soaks run side by side.
             let port = args.get(2).and_then(|p| p.parse().ok()).unwrap_or(9_390);
             soak(Duration::from_secs_f64(hours * 3600.0), port);
+        }
+        Some("overload") => overload::run(args.get(1).map(String::as_str)),
+        Some("overload-server") => {
+            let addr = args[1].parse().expect("address");
+            let headroom = args.get(2).and_then(|h| h.parse().ok()).unwrap_or(0);
+            overload::server(addr, headroom);
         }
         Some("table") | None => {
             let cpus = args.get(1).cloned();

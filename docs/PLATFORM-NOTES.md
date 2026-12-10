@@ -20,10 +20,13 @@ or choose `Workers::blocking`.
 The blocking pool runs one thread per connection, 256 by default, so a connection open and idle costs a
 thread and its stack. Size `Workers::blocking(n)` for connections, not for CPUs.
 
-With no `max_connections`, the soft cap is 8,750 on the reactor and the pool less its headroom on the
-blocking driver: 224 of 256 threads, 6 of 8. Connections above it get the busy refusal. On the blocking
-driver keep-alive is shortened and then closed as the pool fills; on the reactor it is not, because an
-idle connection there costs about 9 KB of heap and no thread.
+With no `max_connections`, the soft cap is 8,750 on the reactor and three quarters of the pool on the
+blocking driver: 192 of 256 threads, 6 of 8. Connections above it get the busy refusal, written by the
+remaining threads; a `max_connections` on the blocking driver gets a third more threads for that. On
+the blocking driver keep-alive is shortened and then closed as the pool fills; a full soft cap stays
+under the point where every reply closes, so the clients it holds keep their connections while others
+are refused. On the reactor keep-alive is not shortened, because an idle connection there costs about
+9 KB of heap and no thread.
 
 On the reactor the hard cap is 10,000 or what the process's descriptors allow, whichever is lower:
 the soft `RLIMIT_NOFILE` less two descriptors per worker and 64 spare. With no `max_connections` the

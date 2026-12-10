@@ -87,6 +87,9 @@ pub(crate) struct WorkerCounters {
     refused: AtomicU64,
     shed: AtomicU64,
     shed_silent: AtomicU64,
+    /// Of `shed`, busy refusals written before any request (a full soft
+    /// cap): arrivals that `requests` does not count.
+    shed_before_request: AtomicU64,
     denied: AtomicU64,
     timed_out: AtomicU64,
     deferred: AtomicU64,
@@ -116,6 +119,8 @@ pub(crate) enum Count {
     Shed,
     /// A silent connection shed to make room for a new one (D-131).
     ShedSilent,
+    /// A busy refusal written before any request: a full soft cap.
+    ShedBeforeRequest,
     Denied,
     TimedOut,
     Deferred,
@@ -156,6 +161,10 @@ impl Counters {
             Count::ShedSilent => {
                 add(&w.shed, 1);
                 add(&w.shed_silent, 1);
+            }
+            Count::ShedBeforeRequest => {
+                add(&w.shed, 1);
+                add(&w.shed_before_request, 1);
             }
             Count::Denied => add(&w.denied, 1),
             Count::TimedOut => add(&w.timed_out, 1),
@@ -237,6 +246,20 @@ impl Counters {
             (
                 w.progress.load(Ordering::Relaxed),
                 w.in_call.load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    /// What `health` weighs for overload: busy refusals (of requests, and of
+    /// connections before their first request) and the arrivals they were
+    /// taken from (requests, and connections refused before one). A silent
+    /// connection closed to make room is neither: the new one was served.
+    pub(crate) fn busy_and_arrivals(&self) -> (u64, u64) {
+        let r = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        self.workers.iter().fold((0, 0), |(busy, arrivals), w| {
+            (
+                busy + r(&w.shed).wrapping_sub(r(&w.shed_silent)),
+                arrivals + r(&w.requests) + r(&w.shed_before_request),
             )
         })
     }

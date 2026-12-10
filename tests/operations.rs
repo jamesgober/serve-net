@@ -701,3 +701,86 @@ fn test_offload_hand_off_cost() {
     let _ = worker.drain(Duration::from_secs(1));
     let _ = pooled.drain(Duration::from_secs(1));
 }
+
+/// `health` under load, polled far faster than a request takes: calls of
+/// 30 ms are not stalls, one call held for over a second is, on that worker
+/// alone, and the issue clears once the call returns.
+#[test]
+fn test_health_reports_one_stalled_worker_under_load() {
+    use serve_net::{Health, HealthIssue};
+    use std::sync::atomic::AtomicBool;
+
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (entered_tx, released) = (Mutex::new(entered_tx), Mutex::new(released));
+    let server = Server::builder()
+        .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
+        .workers(serve_net::Workers::blocking(8))
+        .serve(serve_net::handler(move |req, reply| {
+            if req.path() == "/stall" {
+                entered_tx.lock().unwrap().send(()).unwrap();
+                let _ = released.lock().unwrap().recv();
+            } else {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            reply.text(200, "ok");
+        }))
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let load: Vec<_> = (0..3)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    assert!(ask(addr, GET).starts_with("HTTP/1.1 200"));
+                }
+            })
+        })
+        .collect();
+    let poll_for = |time: Duration| {
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            let h = server.health();
+            assert_eq!(
+                h,
+                Health::Ok,
+                "a 30 ms call polled every 5 ms is not a stall"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    poll_for(Duration::from_millis(600));
+
+    const STALL: &[u8] = b"GET /stall HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let stalled = std::thread::spawn(move || ask(addr, STALL));
+    entered.recv().unwrap();
+    // Not before a second has passed, however often it is asked.
+    poll_for(Duration::from_millis(800));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let h = loop {
+        let h = server.health();
+        if h != Health::Ok {
+            break h;
+        }
+        assert!(Instant::now() < deadline, "the stall was never reported");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(
+        matches!(&h, Health::Degraded(i) if i.len() == 1 && matches!(i[0], HealthIssue::WorkerStalled { .. })),
+        "{h:?}"
+    );
+
+    release.send(()).unwrap();
+    assert!(stalled.join().unwrap().starts_with("HTTP/1.1 200"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.health() != Health::Ok {
+        assert!(Instant::now() < deadline, "{:?}", server.health());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stop.store(true, Ordering::Relaxed);
+    for l in load {
+        l.join().unwrap();
+    }
+    let _ = server.drain(Duration::from_secs(1));
+}
