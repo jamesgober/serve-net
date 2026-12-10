@@ -40,7 +40,7 @@
 
 ```toml
 [dependencies]
-serve-net = "0.9"
+serve-net = "0.11"
 ```
 
 ```rust

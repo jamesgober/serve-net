@@ -22,8 +22,8 @@ for block in re.findall(r"```rust[^\n]*\n(.*?)```", api, re.S):
     for line in block.split("\n"):
         if line.strip().startswith(("#", "//", "let ", "use ")):
             continue
-        version = re.search(r"0\.(\d)\.\d", line)
-        current = re.search(r'^version = "0\.(\d)', (root / "Cargo.toml").read_text(encoding="utf-8"), re.M)
+        version = re.search(r"0\.(\d+)\.\d+", line)
+        current = re.search(r'^version = "0\.(\d+)', (root / "Cargo.toml").read_text(encoding="utf-8"), re.M)
         if version and current and int(version.group(1)) > int(current.group(1)):
             continue
         fn = re.search(r"\bfn\s+([a-z_0-9]+)", line) if ("pub fn" in line or re.match(r"\s+fn ", line)) else None

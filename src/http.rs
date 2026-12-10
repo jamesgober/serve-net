@@ -23,8 +23,8 @@ use crate::service::{HeadAction, Outcome, UpgradeTarget, UpgradedConn, WorkClass
 /// The reply an HTTP service writes.
 pub type HttpReply = Reply<HttpFamily>;
 
-/// The HTTP family: HTTP/1.1 today, FastCGI and HTTP/2 later, all producing
-/// [`HttpHead`], [`HttpRequest`], and [`HttpReply`].
+/// The HTTP family: HTTP/1.1, HTTP/2 (feature `h2`), and FastCGI from 0.12,
+/// all producing [`HttpHead`], [`HttpRequest`], and [`HttpReply`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HttpFamily;
 
