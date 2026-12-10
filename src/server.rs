@@ -13,7 +13,9 @@ use crate::config::{
 use crate::conn::session::{Cap, Factory, Runtime};
 use crate::conn::{ListenerRuntime, Shared, Tables, UnixRuntime};
 use crate::engine::{Family, Service};
-use crate::error::{ConfigError, ConfigErrors, ConfigWarning, RuleId, ServeError, Subject};
+use crate::error::{
+    ConfigError, ConfigErrors, ConfigWarning, RuleId, ServeError, StartFailed, Subject,
+};
 use crate::health::{HealthState, Tap};
 use crate::hooks::{Admit, Checkpoint, DefaultHooks, Dispatch, HookSet, Hooks, Observer};
 use crate::net::{ControlLine, DriverKind, EventSink, Gate};
@@ -428,8 +430,41 @@ impl<H: Hooks> ServerBuilder<H> {
     ///
     /// [`ConfigErrors`], never empty: every rule that failed.
     pub fn build(self) -> Result<Built<H>, ConfigErrors> {
-        let c = self.config;
-        let findings = validate::check(&Draft {
+        let findings = self.check();
+        if let Some(errors) = ConfigErrors::from_vec(findings.errors) {
+            return Err(errors);
+        }
+        Ok(self.compile(findings.warnings))
+    }
+
+    /// As [`build`](Self::build), but a refused configuration gives back
+    /// every socket passed in with
+    /// [`ListenerSpec::handed_off`](crate::ListenerSpec::handed_off), still
+    /// listening, where `build` closes them.
+    ///
+    /// # Errors
+    ///
+    /// [`StartFailed`] with [`ServeError::Config`] and the sockets.
+    pub fn build_or_give_back(mut self) -> Result<Built<H>, StartFailed> {
+        let findings = self.check();
+        if let Some(errors) = ConfigErrors::from_vec(findings.errors) {
+            let adopted = self
+                .config
+                .listeners
+                .iter_mut()
+                .filter_map(|l| Some((l.name.clone(), l.handle.take()?)))
+                .collect();
+            return Err(StartFailed {
+                error: ServeError::Config(errors),
+                adopted,
+            });
+        }
+        Ok(self.compile(findings.warnings))
+    }
+
+    fn check(&self) -> validate::Findings {
+        let c = &self.config;
+        validate::check(&Draft {
             listeners: &c.listeners,
             profiles: &c.profiles,
             limits: &c.limits,
@@ -440,16 +475,18 @@ impl<H: Hooks> ServerBuilder<H> {
             has_tls: c.has_tls,
             catch_panics: c.catch_panics,
             reserved_percent: c.reserved_percent,
-        });
-        if let Some(errors) = ConfigErrors::from_vec(findings.errors) {
-            return Err(errors);
-        }
+        })
+    }
+
+    /// The profile table and the validated configuration.
+    fn compile(self, warnings: Vec<ConfigWarning>) -> Built<H> {
+        let c = self.config;
         let mut profiles = c.profiles;
         if profiles.is_empty() {
             profiles.push(Profile::new(ProfileId(0)));
         }
         let table = ProfileTable::compile(&profiles, c.limits, c.keep_alive);
-        Ok(Built {
+        Built {
             listeners: c.listeners,
             profiles: table,
             limits: c.limits,
@@ -463,9 +500,9 @@ impl<H: Hooks> ServerBuilder<H> {
             has_control: c.has_control,
             has_tls: c.has_tls,
             catch_panics: c.catch_panics,
-            warnings: findings.warnings,
+            warnings,
             hooks: self.hooks,
-        })
+        }
     }
 }
 
@@ -548,7 +585,8 @@ where
     T: net_io::TlsAcceptor,
 {
     /// Builds net-io's server for `service`: every listener is bound and the
-    /// workers start with the door closed.
+    /// workers start with the door closed. A failure closes the sockets passed
+    /// in; [`bind_or_give_back`](Self::bind_or_give_back) returns them.
     ///
     /// # Errors
     ///
@@ -556,6 +594,20 @@ where
     #[cfg(feature = "http1")]
     pub fn bind<S: crate::HttpService + 'static>(self, service: S) -> Result<Bound, ServeError> {
         self.bind_family(crate::HttpFamily, service)
+    }
+
+    /// As [`bind`](Self::bind), but a failure gives back every socket passed
+    /// in (handed off, or inherited from systemd), still listening.
+    ///
+    /// # Errors
+    ///
+    /// [`StartFailed`]: as `bind`, with the sockets.
+    #[cfg(feature = "http1")]
+    pub fn bind_or_give_back<S: crate::HttpService + 'static>(
+        self,
+        service: S,
+    ) -> Result<Bound, StartFailed> {
+        self.bind_family_or_give_back(crate::HttpFamily, service)
     }
 
     /// As `bind` (feature `http1`), for a custom protocol family.
@@ -568,6 +620,20 @@ where
         family: F,
         service: S,
     ) -> Result<Bound, ServeError> {
+        self.bind_family_or_give_back(family, service)
+            .map_err(ServeError::from)
+    }
+
+    /// As `bind_or_give_back` (feature `http1`), for a custom protocol family.
+    ///
+    /// # Errors
+    ///
+    /// As `bind_or_give_back`.
+    pub fn bind_family_or_give_back<F: Family, S: Service<F> + 'static>(
+        self,
+        family: F,
+        service: S,
+    ) -> Result<Bound, StartFailed> {
         let Built {
             mut listeners,
             profiles,
@@ -584,10 +650,42 @@ where
             hooks,
             ..
         } = self;
+        // Every passed socket leaves its spec first, so each failure below can
+        // give it back (D-153): the handed-off ones here, systemd's next.
+        let mut passed: Vec<Option<net_io::ListenerHandle>> =
+            listeners.iter_mut().map(|l| l.handle.take()).collect();
+        macro_rules! fail {
+            ($error:expr) => {
+                return Err(StartFailed {
+                    error: $error,
+                    adopted: give_back(&listeners, passed),
+                })
+            };
+        }
+        // systemd's sockets, matched to inherited listeners by name or position.
+        if listeners
+            .iter()
+            .any(|l| matches!(l.source, ListenerSource::Inherited { .. }))
+        {
+            match net_io::systemd() {
+                Ok(sockets) => {
+                    let matched = match_inherited(&listeners, sockets);
+                    for (slot, handle) in passed.iter_mut().zip(matched) {
+                        if handle.is_some() {
+                            *slot = handle;
+                        }
+                    }
+                }
+                Err(_) => fail!(ServeError::Inherited {
+                    listener: first_inherited(&listeners),
+                    reason: "the systemd environment (LISTEN_FDS, LISTEN_FDNAMES) is malformed, or a passed descriptor is not a listening socket",
+                }),
+            }
+        }
         let http = is_http::<F>();
         let mismatched = engine_family(&listeners, |id| profiles.get(id).map(|p| p.engine), http);
         if let Some(errors) = ConfigErrors::from_vec(mismatched) {
-            return Err(ServeError::Config(errors));
+            fail!(ServeError::Config(errors));
         }
         // Read once: net-io checks its hard cap against the limit at start, and
         // a reload keeps to what was checked.
@@ -649,7 +747,10 @@ where
         // The hard cap is always serve-net's, so the soft cap sits under it
         // and the busy refusal is written before net-io refuses (D-108).
         global = global.max_connections(hard);
-        let global = global.build().map_err(ServeError::Start)?;
+        let global = match global.build() {
+            Ok(global) => global,
+            Err(e) => fail!(ServeError::Start(e)),
+        };
         let merged = Arc::new(Merged::new(Arc::clone(&hooks.control)));
         let mut net = net_io::ServerBuilder::new()
             .driver(workers.resolved())
@@ -659,72 +760,84 @@ where
         if let Some(clock) = clock {
             net = net.clock(Arc::new(SharedClock(clock)));
         }
-        // systemd's sockets, matched to inherited listeners by name or position.
-        let mut inherited = if listeners
-            .iter()
-            .any(|l| matches!(l.source, ListenerSource::Inherited { .. }))
-        {
-            let passed = net_io::systemd().map_err(|_| ServeError::Inherited {
-                listener: first_inherited(&listeners),
-                reason: "the systemd environment (LISTEN_FDS, LISTEN_FDNAMES) is malformed, or a passed descriptor is not a listening socket",
-            })?;
-            match_inherited(&listeners, passed)
-        } else {
-            Vec::new()
-        };
-        for (index, spec) in listeners.iter_mut().enumerate() {
-            let adopted = match &spec.source {
-                ListenerSource::Inherited { fallback, .. } => {
-                    match inherited.get_mut(index).and_then(Option::take) {
-                        Some(handle) => Some(handle),
-                        None if fallback.is_some() => None,
-                        None => {
-                            return Err(ServeError::Inherited {
-                                listener: spec.name.clone(),
-                                reason: "no socket was passed for this listener and no fallback_bind is set; check the unit's FileDescriptorName=",
-                            });
-                        }
-                    }
-                }
-                ListenerSource::HandedOff => spec.handle.take(),
-                _ => None,
-            };
-            if let Some(handle) = &adopted {
-                let unix = handle.kind() == net_io::Transport::Unix;
-                if unix != spec.ingress.is_unix() {
-                    let reason = if unix {
-                        "the socket is a Unix socket; use Ingress::Unix"
-                    } else {
-                        "the socket is a TCP socket; Ingress::Unix needs a Unix socket"
-                    };
-                    return Err(match spec.source {
-                        ListenerSource::HandedOff => ServeError::HandOff {
-                            listener: spec.name.clone(),
-                            reason,
-                        },
-                        _ => ServeError::Inherited {
-                            listener: spec.name.clone(),
-                            reason,
-                        },
+        // Every check of a passed socket runs before net-io's build, so nothing
+        // after it can fail and close one.
+        let mut exposed = Vec::new();
+        for (spec, handle) in listeners.iter().zip(&passed) {
+            let Some(handle) = handle else {
+                if matches!(
+                    spec.source,
+                    ListenerSource::Inherited { fallback: None, .. }
+                ) {
+                    fail!(ServeError::Inherited {
+                        listener: spec.name.clone(),
+                        reason: "no socket was passed for this listener and no fallback_bind is set; check the unit's FileDescriptorName=",
                     });
                 }
+                continue;
+            };
+            let unix = handle.kind() == net_io::Transport::Unix;
+            if unix != spec.ingress.is_unix() {
+                let reason = if unix {
+                    "the socket is a Unix socket; use Ingress::Unix"
+                } else {
+                    "the socket is a TCP socket; Ingress::Unix needs a Unix socket"
+                };
+                let listener = spec.name.clone();
+                fail!(match spec.source {
+                    ListenerSource::HandedOff => ServeError::HandOff { listener, reason },
+                    _ => ServeError::Inherited { listener, reason },
+                });
             }
-            let net_spec = net_listener(
+            // A passed socket's address is known only from the socket: one
+            // that trusts a front end on a public address is refused, as a
+            // configured one is at build (D-111).
+            if let net_io::Endpoint::Ip(addr) = handle.local() {
+                if matches!(spec.ingress, Ingress::Proxy(_))
+                    && spec.public_bind.is_none()
+                    && validate::is_public(addr.ip())
+                {
+                    exposed.push(ConfigError::new(
+                        RuleId::PublicBind,
+                        Subject::Listener(spec.name.clone()),
+                        validate::PUBLIC_BIND.0,
+                        validate::PUBLIC_BIND.1,
+                    ));
+                }
+            }
+        }
+        if let Some(errors) = ConfigErrors::from_vec(exposed) {
+            fail!(ServeError::Config(errors));
+        }
+        // What net-io fixed for each listener, for a reload to compare.
+        let net_limits = match listeners
+            .iter()
+            .map(|l| listener_limits(l, &profiles, &limits, transport.as_ref(), hard))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(limits) => limits,
+            Err(e) => fail!(e),
+        };
+        // Which listeners hand net-io a socket, in order: net-io gives them
+        // back in that order when its build fails.
+        let mut adopted_at = Vec::new();
+        for (index, spec) in listeners.iter().enumerate() {
+            if passed[index].is_some() {
+                adopted_at.push(index);
+            }
+            match net_listener(
                 spec,
-                adopted,
+                &mut passed[index],
                 &profiles,
                 &limits,
                 transport.as_ref(),
                 hard,
                 true,
-            )?;
-            net = net.listener(net_spec);
+            ) {
+                Ok(net_spec) => net = net.listener(net_spec),
+                Err(e) => fail!(e),
+            }
         }
-        // What net-io fixed for each listener, for a reload to compare.
-        let net_limits = listeners
-            .iter()
-            .map(|l| listener_limits(l, &profiles, &limits, transport.as_ref(), hard))
-            .collect::<Result<Vec<_>, _>>()?;
         let tables = Arc::new(Snapshot::new(Tables {
             profiles,
             listeners: runtime_listeners.into_iter().map(Some).collect(),
@@ -773,8 +886,16 @@ where
             .gate(hooks.gate)
             .events(events)
             .tls(hooks.tls)
-            .build()
-            .map_err(|e| bind_error(&listeners, e))?;
+            .build_or_give_back();
+        let server = match server {
+            Ok(server) => server,
+            Err(failed) => {
+                for (index, handle) in adopted_at.iter().zip(failed.adopted) {
+                    passed[*index] = Some(handle);
+                }
+                fail!(bind_error(&listeners, failed.error));
+            }
+        };
         // SameUser: the uid this process runs as is the owner of the socket
         // file it created (or was given; an inherited file is the service's).
         for info in server.listeners() {
@@ -786,38 +907,6 @@ where
                     let _ = cell.set(uid);
                 }
             }
-        }
-        // A socket passed in (systemd, a supervisor) has an address only now:
-        // one that trusts a front end on a public address is refused before
-        // the door opens, as a bound one is at build (D-111).
-        let exposed: Vec<ConfigError> = server
-            .listeners()
-            .iter()
-            .filter_map(|info| {
-                let spec = listeners.get(usize::from(info.id.get()))?;
-                let net_io::Endpoint::Ip(addr) = info.local else {
-                    return None;
-                };
-                let passed = matches!(
-                    spec.source,
-                    ListenerSource::Inherited { .. } | ListenerSource::HandedOff
-                );
-                (passed
-                    && matches!(spec.ingress, Ingress::Proxy(_))
-                    && spec.public_bind.is_none()
-                    && validate::is_public(addr.ip()))
-                .then(|| {
-                    ConfigError::new(
-                        RuleId::PublicBind,
-                        Subject::Listener(spec.name.clone()),
-                        validate::PUBLIC_BIND.0,
-                        validate::PUBLIC_BIND.1,
-                    )
-                })
-            })
-            .collect();
-        if let Some(errors) = ConfigErrors::from_vec(exposed) {
-            return Err(ServeError::Config(errors));
         }
         let listeners = listeners
             .iter()
@@ -1019,14 +1108,17 @@ pub(crate) fn listener_meta(l: &ListenerSpec, net_limits: net_io::Limits) -> Lis
 /// net-io's listener for a spec.
 pub(crate) fn net_listener(
     spec: &ListenerSpec,
-    adopted: Option<net_io::ListenerHandle>,
+    adopted: &mut Option<net_io::ListenerHandle>,
     profiles: &ProfileTable,
     limits: &Limits,
     base: Option<&net_io::Limits>,
     hard: u32,
     named: bool,
 ) -> Result<net_io::ListenerSpec, ServeError> {
-    let net_spec = match (&spec.source, adopted) {
+    // Checked before the socket is taken, so an error leaves it with the
+    // caller.
+    let fixed = listener_limits(spec, profiles, limits, base, hard)?;
+    let net_spec = match (&spec.source, adopted.take()) {
         (_, Some(handle)) => net_io::ListenerSpec::adopt(handle),
         (
             ListenerSource::Inherited {
@@ -1063,7 +1155,7 @@ pub(crate) fn net_listener(
             });
         }
     };
-    let mut net_spec = net_spec.limits(listener_limits(spec, profiles, limits, base, hard)?);
+    let mut net_spec = net_spec.limits(fixed);
     if named {
         // A reload that replaces a listener binds it before the old one goes,
         // and net-io wants names unique.
@@ -1158,6 +1250,19 @@ pub(crate) fn listener_limits(
 }
 
 /// The first inherited listener's name, for an error about the environment.
+/// The passed sockets still held, each with its listener's name, in
+/// listener order.
+fn give_back(
+    listeners: &[ListenerSpec],
+    passed: Vec<Option<net_io::ListenerHandle>>,
+) -> Vec<(String, net_io::ListenerHandle)> {
+    listeners
+        .iter()
+        .zip(passed)
+        .filter_map(|(l, h)| Some((l.name.clone(), h?)))
+        .collect()
+}
+
 fn first_inherited(listeners: &[ListenerSpec]) -> String {
     listeners
         .iter()

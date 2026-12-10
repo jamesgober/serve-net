@@ -13,6 +13,26 @@
 
 ---
 
+## [0.11.10] - 2026-12-10
+
+### Added
+
+- `ServerBuilder::build_or_give_back`, `Built::bind_or_give_back`, and
+  `Built::bind_family_or_give_back`: when a start fails, every socket passed
+  in with `ListenerSpec::handed_off` or inherited from systemd comes back
+  still listening, in a `StartFailed` beside the error, instead of being
+  closed. A supervisor can try again or keep the old process serving. The
+  existing `build`, `bind`, and `bind_family` are unchanged.
+
+### Changed
+
+- serve-net requires net-io 0.8.11.
+- A passed socket behind a proxy on a public address is refused before
+  net-io starts the server's workers, where it was refused just after; the
+  door was closed either way.
+
+---
+
 ## [0.11.9] - 2026-12-10
 
 ### Fixed
@@ -920,7 +940,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.9...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.11.10...HEAD
+[0.11.10]: https://github.com/jamesgober/serve-net/compare/v0.11.9...v0.11.10
 [0.11.9]: https://github.com/jamesgober/serve-net/compare/v0.11.8...v0.11.9
 [0.11.8]: https://github.com/jamesgober/serve-net/compare/v0.11.7...v0.11.8
 [0.11.7]: https://github.com/jamesgober/serve-net/compare/v0.11.6...v0.11.7

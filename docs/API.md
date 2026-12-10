@@ -1,7 +1,7 @@
 # serve-net - API Reference
 
 > Reference for every public item in `serve-net`, with signatures, behaviour, errors, costs, and examples.
-> **Current release: `0.11.9`.** This document is the contract for `0.3.0` to `1.0.0`. Each item carries the version that ships it; an item marked with a later version than the current release is specified here and not yet in the crate. Names and signatures do not change after `0.2.0` without a decision-log entry in [`../dev/PLAN.md`](../dev/PLAN.md).
+> **Current release: `0.11.10`.** This document is the contract for `0.3.0` to `1.0.0`. Each item carries the version that ships it; an item marked with a later version than the current release is specified here and not yet in the crate. Names and signatures do not change after `0.2.0` without a decision-log entry in [`../dev/PLAN.md`](../dev/PLAN.md).
 
 <sub>Copyright &copy; 2026 <strong>James Gober</strong>.</sub>
 
@@ -496,6 +496,7 @@ let server = Server::builder()
 ```rust
 impl<H: Hooks> ServerBuilder<H> {
     pub fn build(self) -> Result<Built<H>, ConfigErrors>;
+    pub fn build_or_give_back(self) -> Result<Built<H>, StartFailed>;                    // 0.11.10
 }
 
 #[must_use]
@@ -505,6 +506,8 @@ impl<H: Hooks> Built<H> {
     pub fn profiles(&self) -> &ProfileTable;
     pub fn bind<S: HttpService>(self, service: S) -> Result<Bound, ServeError>;           // A-21
     pub fn bind_family<F: Family, S: Service<F>>(self, family: F, service: S) -> Result<Bound, ServeError>;
+    pub fn bind_or_give_back<S: HttpService>(self, service: S) -> Result<Bound, StartFailed>;   // 0.11.10
+    pub fn bind_family_or_give_back<F: Family, S: Service<F>>(self, family: F, service: S) -> Result<Bound, StartFailed>;   // 0.11.10
 }
 
 #[non_exhaustive]
@@ -518,6 +521,9 @@ impl fmt::Display for ConfigWarning;
 | Item | Grade | Tier | Version | Cost |
 |---|---|---|---|---|
 | `build`, `Built::warnings`, `Built::profiles`, `ConfigWarning` | P0 | 2 | `0.3.0` | at most 1 ms for 64 listeners and 255 profiles [est.] |
+| `build_or_give_back`, `bind_or_give_back`, `bind_family_or_give_back` | P1 | 2 | `0.11.10` | as `build` and `bind`; net-io duplicates each passed socket once at its build, and the copies close when it succeeds |
+
+`build`, `bind`, and `bind_family` close the sockets a configuration was given (`ListenerSpec::handed_off`, and the sockets inherited from systemd) when they fail. The `_or_give_back` forms return them instead, in a [`StartFailed`](#startfailed), still listening, so a supervisor can try again or hand them to another process. Every check of a passed socket (its kind, and a public address behind a proxy) runs before net-io's build, so once that succeeds nothing can fail and close one. `serve` is `build`, `bind`, and `open`, and closes them; a program that needs them back calls the three itself.
 
 Errors: [`ConfigErrors`](#configerrors-configerror), never empty, each entry with a rule, the listener or profile, a message, and a hint ("bind 127.0.0.1 or a Unix socket, or call allow_public_bind with the reason").
 
@@ -2325,6 +2331,7 @@ pub enum ServeError {
 impl fmt::Display for ServeError;
 impl std::error::Error for ServeError;    // source(): the NetError or the ConfigErrors
 impl From<ConfigErrors> for ServeError;   // Config(..)
+impl From<StartFailed> for ServeError;    // the error; the sockets close
 ```
 
 | Variant | When | What to do |
@@ -2347,6 +2354,21 @@ match serve_net::http("127.0.0.1:80", |_req, reply| { reply.text(200, "ok"); }) 
     Err(e) => eprintln!("{e}"),
 }
 ```
+
+### `StartFailed`
+
+```rust
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct StartFailed {
+    pub error: ServeError,
+    pub adopted: Vec<(String, net_io::ListenerHandle)>,
+}
+impl fmt::Display for StartFailed;          // as its error
+impl std::error::Error for StartFailed;     // source(): the error's source
+```
+
+The error from `build_or_give_back`, `bind_or_give_back`, and `bind_family_or_give_back`: why the start failed, and every socket passed in, still listening, with the name of the listener it was given to, in listener order. An adopted Unix socket keeps its file. A handle passed to `ListenerSpec::handed_off` serves again; dropping it closes the socket. Sockets systemd passed that no listener named are closed, as with `bind`. P1, Tier 2, `0.11.10`.
 
 ### `ConfigErrors`, `ConfigError`
 

@@ -251,7 +251,7 @@ impl Reloader {
         for spec in added {
             let result = net_listener(
                 &spec,
-                None,
+                &mut None,
                 &table,
                 &limits,
                 self.transport.as_ref(),

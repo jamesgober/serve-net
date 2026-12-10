@@ -8,7 +8,7 @@
 //!
 //! ## Status
 //!
-//! `0.11.9`: HTTP/1.1, and HTTP/2 through h2-net (feature `h2`), over
+//! `0.11.10`: HTTP/1.1, and HTTP/2 through h2-net (feature `h2`), over
 //! net-io's reactor (or its blocking pool), directly,
 //! over TLS, behind a reverse proxy, or on a Unix socket, with WebSocket
 //! upgrades (feature `ws`), streaming bodies and replies, an offload pool, live reload, and restarts that drop nothing. The public API is locked in `docs/API.md`, and the design behind
@@ -71,7 +71,9 @@ pub use config::{
     UnixPeerTrust, UnknownClient, Workers,
 };
 pub use envelope::{Envelope, RequestSeq};
-pub use error::{ConfigError, ConfigErrors, ConfigWarning, EndReason, RuleId, ServeError, Subject};
+pub use error::{
+    ConfigError, ConfigErrors, ConfigWarning, EndReason, RuleId, ServeError, StartFailed, Subject,
+};
 pub use health::{Health, HealthIssue, ListenerInfo, ListenerState};
 pub use hooks::{
     Admit, Admitted, Checkpoint, CheckpointAt, DefaultHooks, Dispatch, HookSet, Hooks, InFlightCap,
