@@ -36,6 +36,61 @@ const SHAPES: &[(&str, usize, usize)] = &[
     ("P-4 churn, 64 connections", 64, 0),
 ];
 
+/// NFR-18: live heap bytes, counted only once the soak server turns the
+/// count on. The benchmark servers never do, so each of their allocations
+/// pays one relaxed load, the same for serve-net and hyper.
+struct Counting;
+
+static COUNTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LIVE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn count(delta: i64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if COUNTING.load(Relaxed) {
+        LIVE.fetch_add(delta, Relaxed);
+    }
+}
+
+// SAFETY: every method passes the call to `System` unchanged and only counts
+// the sizes, so `System`'s guarantees hold.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+        let p = unsafe { std::alloc::System.alloc(layout) };
+        if !p.is_null() {
+            count(layout.size() as i64);
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
+        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            count(layout.size() as i64);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        count(-(layout.size() as i64));
+        // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
+        let p = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            count(new_size as i64 - layout.size() as i64);
+        }
+        p
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
 const ROUNDS: usize = 5;
 const SECONDS: u64 = 10;
 const WARM: Duration = Duration::from_secs(2);
@@ -405,7 +460,7 @@ fn server(stack: &str, addr: SocketAddr, workers: u16) {
 fn serve_net_server(addr: SocketAddr, workers: u16) {
     use serve_net::{KeepAlive, ListenerSpec, Server, Workers};
     let running = Server::builder()
-        .listener(ListenerSpec::tcp("bench", &addr.to_string()))
+        .listener(ListenerSpec::tcp("bench", addr.to_string()))
         .workers(Workers::reactor(workers))
         .keep_alive(KeepAlive::new().max_requests(u32::MAX))
         // Every benchmark connection comes from 127.0.0.1, and net-io caps a
@@ -472,21 +527,67 @@ fn hyper_server(addr: SocketAddr, workers: u16) {
         });
 }
 
-/// NFR-18: the soak server. Small and large replies, a buffered POST body,
-/// and the defaults for everything else.
-fn soak_server(addr: SocketAddr) {
-    use serve_net::{ListenerSpec, Server};
-    static BIG: [u8; 256 * 1024] = [b'x'; 256 * 1024];
-    static RUNNING: std::sync::OnceLock<std::sync::Mutex<serve_net::Running>> =
-        std::sync::OnceLock::new();
-    let running = Server::builder()
-        .listener(ListenerSpec::tcp("soak", &addr.to_string()))
-        .serve(serve_net::handler(|req, reply| match req.path() {
+static SOAK_BIG: [u8; 256 * 1024] = [b'x'; 256 * 1024];
+static SOAK_RUNNING: std::sync::OnceLock<std::sync::Mutex<serve_net::Running>> =
+    std::sync::OnceLock::new();
+
+/// The soak server's service: small and large replies, a buffered POST
+/// body, a reply streamed in parts, and an upload read in pieces, so the
+/// soak also runs the paths that call the service again (`Outcome::More`).
+struct Soak;
+
+impl serve_net::HttpService for Soak {
+    fn head(
+        &self,
+        head: &serve_net::HttpHead<'_>,
+        _env: &mut serve_net::Envelope,
+    ) -> serve_net::HeadAction {
+        if head.path() == "/upload" {
+            serve_net::HeadAction::ProceedWith(serve_net::BodyPolicy::Stream)
+        } else {
+            serve_net::HeadAction::Proceed
+        }
+    }
+
+    fn call(
+        &self,
+        req: &serve_net::HttpRequest<'_>,
+        _env: &serve_net::Envelope,
+        reply: &mut serve_net::HttpReply,
+    ) -> serve_net::Outcome {
+        use serve_net::Outcome;
+        match req.path() {
             "/big" => {
-                reply.status(200).body_static(&BIG);
+                reply.status(200).body_static(&SOAK_BIG);
+            }
+            "/stream" => {
+                // 256 KiB in 16 KiB parts with a declared length: sixteen
+                // calls, each after the client took the part before.
+                let mut stream = reply.stream_sized(SOAK_BIG.len() as u64);
+                let at = stream.sent() as usize;
+                stream.send(&SOAK_BIG[at..at + 16 * 1024]);
+                return if stream.remaining() == Some(0) {
+                    Outcome::Done
+                } else {
+                    Outcome::More
+                };
+            }
+            "/upload" => {
+                let serve_net::HttpBody::Chunk { last, .. } = req.body() else {
+                    reply.text(500, "not a piece");
+                    return Outcome::Done;
+                };
+                if !last {
+                    return Outcome::More;
+                }
+                reply.text(200, "ok");
+            }
+            "/heap" => {
+                let live = LIVE.load(std::sync::atomic::Ordering::Relaxed);
+                reply.text(200, &live.to_string());
             }
             "/stats" => {
-                let t = RUNNING
+                let t = SOAK_RUNNING
                     .get()
                     .map(|r| format!("{:?}", r.lock().unwrap().stats().transport))
                     .unwrap_or_default();
@@ -499,9 +600,28 @@ fn soak_server(addr: SocketAddr) {
             _ => {
                 reply.text(200, "ok");
             }
-        }))
+        }
+        Outcome::Done
+    }
+}
+
+/// NFR-18: the soak server, with the defaults for everything but its
+/// service.
+fn soak_server(addr: SocketAddr) {
+    use serve_net::{ListenerSpec, Server};
+    COUNTING.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Four clients keep at most four requests in flight, so a cap of 16 per
+    // worker with a reserve for the lane they use never sheds unless a slot
+    // is not given back; hours of that show as 503s, which fail the soak.
+    let cap = serve_net::InFlightCap::new()
+        .per_worker(16)
+        .reserve(serve_net::Lane(4), 25);
+    let running = Server::builder()
+        .listener(ListenerSpec::tcp("soak", addr.to_string()))
+        .admit(cap)
+        .serve(Soak)
         .expect("soak server");
-    let _ = RUNNING.set(std::sync::Mutex::new(running));
+    let _ = SOAK_RUNNING.set(std::sync::Mutex::new(running));
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }
@@ -593,13 +713,17 @@ fn soak_round(addr: SocketAddr, kept: &mut Option<(std::net::TcpStream, u32)>) -
             }
         }
     }
-    // A large reply, a POST, a churned connection, and a malformed request.
-    let cases: [(&[u8], &[u8]); 4] = [
+    // A large reply, a streamed reply, a POST, a streamed upload, a churned
+    // connection, and a malformed request.
+    let upload = soak_upload();
+    let cases: [(&[u8], &[u8]); 6] = [
         (b"GET /big HTTP/1.1\r\nHost: s\r\nConnection: close\r\n\r\n", b"HTTP/1.1 200"),
+        (b"GET /stream HTTP/1.1\r\nHost: s\r\nConnection: close\r\n\r\n", b"HTTP/1.1 200"),
         (
             b"POST /post HTTP/1.1\r\nHost: s\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
             b"HTTP/1.1 200",
         ),
+        (upload, b"HTTP/1.1 200"),
         (GET_CLOSE, b"HTTP/1.1 200"),
         (b"GET / HTTP/1.1\r\nBad Header\r\n\r\n", b"HTTP/1.1 400"),
     ];
@@ -631,6 +755,36 @@ fn soak_round(addr: SocketAddr, kept: &mut Option<(std::net::TcpStream, u32)>) -
     (done, bad, transient)
 }
 
+/// A 64 KiB upload in 4 KiB chunks, which the soak server reads in pieces.
+fn soak_upload() -> &'static [u8] {
+    static UPLOAD: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    UPLOAD.get_or_init(|| {
+        let mut r = b"POST /upload HTTP/1.1\r\nHost: s\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for _ in 0..16 {
+            r.extend_from_slice(b"1000\r\n");
+            r.extend_from_slice(&[b'u'; 4096]);
+            r.extend_from_slice(b"\r\n");
+        }
+        r.extend_from_slice(b"0\r\n\r\n");
+        r
+    })
+}
+
+/// The soak server's live heap bytes, from `/heap`.
+fn heap(addr: SocketAddr) -> Option<i64> {
+    let mut s = std::net::TcpStream::connect(addr).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    s.write_all(b"GET /heap HTTP/1.1\r\nHost: s\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut t = String::new();
+    s.read_to_string(&mut t).ok()?;
+    t.split("\r\n\r\n").nth(1)?.trim().parse().ok()
+}
+
+fn mean(xs: &[i64]) -> i64 {
+    xs.iter().sum::<i64>() / xs.len().max(1) as i64
+}
+
 fn soak(time: Duration, port: u16) {
     let mut child = start("soak", port, None);
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -660,6 +814,8 @@ fn soak(time: Duration, port: u16) {
     let mut baseline: Option<(u64, usize)> = None;
     let mut worst = (0u64, 0usize);
     let mut failed = None;
+    // Live heap bytes once a minute, with the minute they were read.
+    let mut heaps: Vec<(u64, i64)> = Vec::new();
     while start_at.elapsed() < time {
         std::thread::sleep(Duration::from_secs(60));
         use std::sync::atomic::Ordering::Relaxed;
@@ -672,11 +828,16 @@ fn soak(time: Duration, port: u16) {
             baseline = Some((rss, fds));
         }
         worst = (worst.0.max(rss), worst.1.max(fds));
+        let live = heap(addr);
+        if let Some(h) = live {
+            heaps.push((minutes, h));
+        }
         println!(
-            "{minutes:>5} min: {} requests, {} unexpected, {} transient, rss {rss} KiB, {fds} descriptors",
+            "{minutes:>5} min: {} requests, {} unexpected, {} transient, rss {rss} KiB, {fds} descriptors, heap {} bytes",
             done.load(Relaxed),
             bad.load(Relaxed),
-            transient.load(Relaxed)
+            transient.load(Relaxed),
+            live.map_or("?".to_owned(), |h| h.to_string())
         );
         // About one request in six opens a fresh connection; more than 0.1%
         // of those failing once is not noise.
@@ -711,9 +872,43 @@ fn soak(time: Duration, port: u16) {
     }
     let _ = child.kill();
     let _ = child.wait();
+    // NFR-18: live heap after warm-up grows less than 1%. The warm level is
+    // the mean of minutes 10 to 60, the end level the mean of the last hour;
+    // a mean of about fifty readings evens out the replies in flight at any
+    // one reading. A run under two hours has no separate last hour and only
+    // reports the levels.
+    let warm: Vec<i64> = heaps
+        .iter()
+        .filter(|(m, _)| (10..60).contains(m))
+        .map(|&(_, h)| h)
+        .collect();
+    let last_minute = heaps.last().map_or(0, |&(m, _)| m);
+    // The levels go on the last line, which the CI summary keeps from every run.
+    let mut heap_levels = String::from("no heap readings");
+    if last_minute >= 120 && !warm.is_empty() {
+        let end: Vec<i64> = heaps
+            .iter()
+            .filter(|(m, _)| *m + 60 > last_minute)
+            .map(|&(_, h)| h)
+            .collect();
+        let (w, e) = (mean(&warm), mean(&end));
+        heap_levels = format!("heap warm {w} bytes, last hour {e} bytes");
+        if failed.is_none() && e > w + w / 100 {
+            failed = Some(format!("heap grew more than 1%: {w} to {e} bytes"));
+        }
+    } else if !heaps.is_empty() {
+        let hs: Vec<i64> = heaps.iter().map(|&(_, h)| h).collect();
+        heap_levels = format!(
+            "heap mean {} bytes over {} readings, {} to {} (too short to check 1%)",
+            mean(&hs),
+            hs.len(),
+            hs.iter().min().unwrap(),
+            hs.iter().max().unwrap()
+        );
+    }
     use std::sync::atomic::Ordering::Relaxed;
     println!(
-        "soak: {:.1} h, {} requests, {} transient, baseline {baseline:?}, worst rss {} KiB and {} descriptors: {}",
+        "soak: {:.1} h, {} requests, {} transient, baseline {baseline:?}, worst rss {} KiB and {} descriptors, {heap_levels}: {}",
         start_at.elapsed().as_secs_f64() / 3600.0,
         done.load(Relaxed),
         transient.load(Relaxed),

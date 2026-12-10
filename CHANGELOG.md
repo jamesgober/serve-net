@@ -11,6 +11,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `HttpFamily` docs and `docs/API.md` still called HTTP/2 a later
+  addition; it ships behind the `h2` feature. `docs/API.md` also named 0.7.1
+  as the current release.
+
 ---
 
 ## [0.11.8] - 2026-12-09

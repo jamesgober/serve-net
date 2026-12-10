@@ -1,9 +1,12 @@
 name: Soak
 
 # The 24 h soak (NFR-18) on CI: `compare soak` runs serve-net's soak server
-# under a rate-limited mix (keep-alive GETs, 256 KiB replies, POST bodies,
-# churn, malformed requests) and checks every minute for unexpected answers,
-# transient failures, and growth in memory or descriptors. A job ends at 6
+# under a rate-limited mix (keep-alive GETs, 256 KiB replies whole and
+# streamed in parts, POST bodies buffered and read in pieces, churn, malformed
+# requests) and checks every minute for unexpected answers, transient
+# failures, and growth in memory or descriptors. A run of two hours or more
+# also fails if the live heap of its last hour is more than 1% over its
+# level from minutes 10 to 60. A job ends at 6
 # hours, so a 24 h soak is a chain: each run soaks for `minutes`, takes the
 # logs of the runs before it (`seed_run`), and starts the next run itself
 # until `remaining` is used up. One long job at a time. Each run is a fresh

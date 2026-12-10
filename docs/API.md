@@ -1,7 +1,7 @@
 # serve-net - API Reference
 
 > Reference for every public item in `serve-net`, with signatures, behaviour, errors, costs, and examples.
-> **Current release: `0.7.1`.** This document is the contract for `0.3.0` to `1.0.0`. Each item carries the version that ships it; an item marked with a later version than the current release is specified here and not yet in the crate. Names and signatures do not change after `0.2.0` without a decision-log entry in [`../dev/PLAN.md`](../dev/PLAN.md).
+> **Current release: `0.11.8`.** This document is the contract for `0.3.0` to `1.0.0`. Each item carries the version that ships it; an item marked with a later version than the current release is specified here and not yet in the crate. Names and signatures do not change after `0.2.0` without a decision-log entry in [`../dev/PLAN.md`](../dev/PLAN.md).
 
 <sub>Copyright &copy; 2026 <strong>James Gober</strong>.</sub>
 
@@ -1265,7 +1265,7 @@ The engine a profile's connections start with, chosen by the TLS handshake's ALP
 
 ## The HTTP family
 
-Feature `http1` (and `fastcgi`, which produces the same types). Every HTTP ingress (direct, PROXY, forwarded headers, Unix socket, FastCGI, and HTTP/2 later) produces these types, so a service never depends on how requests reach it.
+Feature `http1` (and `h2` and `fastcgi`, which produce the same types). Every HTTP ingress (direct, PROXY, forwarded headers, Unix socket, HTTP/2, and FastCGI from `0.12.0`) produces these types, so a service never depends on how requests reach it.
 
 ### `HttpService`
 
@@ -1442,7 +1442,7 @@ pub enum HttpBody<'a> {
 impl<'a> HttpBody<'a> { pub fn bytes(&self) -> &'a [u8]; }
 ```
 
-The request a service answers. The same type for HTTP/1.1, FastCGI, and (later) HTTP/2. P0, Tier 1, `0.3.0`.
+The request a service answers. The same type for HTTP/1.1, HTTP/2, and FastCGI (`0.12.0`). P0, Tier 1, `0.3.0`.
 
 ```rust
 let reply = serve_net::testing::respond(
