@@ -37,7 +37,12 @@ pub struct HttpFamily;
 pub struct HttpHead<'a> {
     raw: RequestHead<'a>,
     client: ClientInfo,
+    /// The authority a trusted source gave; `None` with `from_host` means
+    /// the request's own `Host` (or `:authority`), read when asked for.
     authority: Option<&'a str>,
+    /// The authority is the request's own, read from `raw` on demand: most
+    /// services never ask, and a view is built twice per request (D-154).
+    from_host: bool,
     /// An HTTP/2 extended `CONNECT` for `websocket` (RFC 8441), seen as
     /// the `GET` it replaces.
     h2_websocket: bool,
@@ -108,7 +113,11 @@ impl<'a> HttpHead<'a> {
     /// The normalized authority.
     #[must_use]
     pub fn authority(&self) -> Option<&'a str> {
-        self.authority
+        if self.from_host {
+            self.raw.host()
+        } else {
+            self.authority
+        }
     }
 
     /// The request's client.
@@ -326,6 +335,7 @@ impl DetachedRequest<HttpFamily> for OwnedRequest {
                 raw: head.view(),
                 client: self.client,
                 authority: self.authority.as_deref(),
+                from_host: false,
                 h2_websocket: false,
             },
             body: &self.body,
@@ -514,6 +524,9 @@ impl fmt::Debug for HttpRequest<'_> {
 
 /// The most fields one reply may carry; more turns it into the 500 refusal.
 const MAX_FIELDS: usize = 64;
+/// Reply fields written from a list on the stack; more take one allocation
+/// per reply (D-154).
+const INLINE_FIELDS: usize = 16;
 
 /// The HTTP family's reply data. Services use [`HttpReply`]'s methods.
 #[derive(Default)]
@@ -914,6 +927,109 @@ impl<'h> FieldLines<'h> for RequestHead<'h> {
     }
 }
 
+/// `HttpFamily::head` behind a proxy: the forwarded walk, or the PROXY
+/// header's facts, and the authority the source may set.
+#[inline(never)]
+fn behind_proxy<'a>(
+    raw: RequestHead<'a>,
+    cx: &HeadContext<'a>,
+    base: ClientInfo,
+    proxy: &crate::ProxySource,
+) -> Result<(HttpHead<'a>, ClientInfo), EngineError> {
+    let ingress_error = EngineError {
+        kind: RefusalKind::Ingress,
+        status: 400,
+    };
+    match proxy.kind {
+        ProxyKind::Headers(source) => {
+            if let Some(client) = cx.resolved {
+                // Built again for the call: the walk already ran at the
+                // head. The host is the proxy's only when that walk went
+                // through a trusted hop; from any other peer the
+                // forwarded fields are the client's own words (T-17).
+                let host = if proxy.trust_host && client.ingress() == IngressKind::Forwarded {
+                    forwarded::trusted_host(source, &raw)
+                } else {
+                    None
+                };
+                let authority = host.or_else(|| raw.host());
+                return Ok((
+                    HttpHead {
+                        raw,
+                        client,
+                        authority,
+                        from_host: false,
+                        h2_websocket: false,
+                    },
+                    client,
+                ));
+            }
+            // A Unix socket peer has no address; it passed its credential
+            // check, so the walk starts from a trusted hop.
+            let unix = base.ingress() == IngressKind::Unix;
+            let peer = match base.peer() {
+                Some(p) => Some(p),
+                None if unix => None,
+                None => return Err(ingress_error),
+            };
+            let rules = forwarded::Rules {
+                source,
+                trusted: &proxy.trusted,
+                max_hops: proxy.max_hops,
+                missing: proxy.missing,
+                unknown: proxy.unknown,
+                trust_scheme: proxy.trust_scheme,
+                trust_host: proxy.trust_host,
+            };
+            let found = forwarded::resolve_from(
+                peer.map(|p| p.ip()),
+                peer.map_or(0, |p| p.port()),
+                &rules,
+                &raw,
+            )
+            .map_err(|_| ingress_error)?;
+            let client = if found.forwarded {
+                base.behind_proxy(found.client, found.port, found.hops, IngressKind::Forwarded)
+                    .with_scheme(found.scheme.unwrap_or(cx.declared_scheme))
+            } else {
+                base
+            };
+            let authority = found.host.or_else(|| raw.host());
+            Ok((
+                HttpHead {
+                    raw,
+                    client,
+                    authority,
+                    from_host: false,
+                    h2_websocket: false,
+                },
+                client,
+            ))
+        }
+        ProxyKind::ProxyProtocol(_) => {
+            // The session built the client from net-io's PROXY facts.
+            let client = base;
+            let tlv = if proxy.trust_host {
+                cx.proxy_facts
+                    .and_then(|f| f.authority())
+                    .filter(|a| forwarded::valid_authority(a.as_bytes()))
+            } else {
+                None
+            };
+            Ok((
+                HttpHead {
+                    raw,
+                    client,
+                    authority: tlv.or_else(|| raw.host()),
+                    from_host: false,
+                    h2_websocket: false,
+                },
+                client,
+            ))
+        }
+    }
+}
+
 impl Family for HttpFamily {
     type Engine = Http1;
     type Head<'a> = HttpHead<'a>;
@@ -927,6 +1043,10 @@ impl Family for HttpFamily {
         Http1::new(engine_limits, profile.wipe_buffers)
     }
 
+    // Inline: passed through memory, the head's halves were written as two
+    // words and read back as one, a store-forwarding stall on every view
+    // (D-154). The proxy paths stay out of line in `behind_proxy`.
+    #[inline]
     fn head<'a>(
         &self,
         raw: RequestHead<'a>,
@@ -937,8 +1057,8 @@ impl Family for HttpFamily {
         // layer, before any service code sees the request. Checked once, at
         // the head; the view built again for the call is the same request.
         if cx.resolved.is_none() && cx.sni_check {
-            if let (Some(sni), Some(host)) = (cx.tls.and_then(net_io::TlsInfo::sni), raw.host()) {
-                if !same_host(host, sni) {
+            if let Some(sni) = cx.tls.and_then(net_io::TlsInfo::sni) {
+                if raw.host().is_some_and(|host| !same_host(host, sni)) {
                     return Err(EngineError {
                         kind: RefusalKind::Misdirected,
                         status: 421,
@@ -946,106 +1066,20 @@ impl Family for HttpFamily {
                 }
             }
         }
-        let ingress_error = EngineError {
-            kind: RefusalKind::Ingress,
-            status: 400,
-        };
         let Some(proxy) = cx.proxy else {
             return Ok((
                 HttpHead {
                     raw,
                     client: base,
-                    authority: raw.host(),
+                    authority: None,
+                    from_host: true,
                     h2_websocket: false,
                 },
                 base,
             ));
         };
-        match proxy.kind {
-            ProxyKind::Headers(source) => {
-                if let Some(client) = cx.resolved {
-                    // Built again for the call: the walk already ran at the
-                    // head. The host is the proxy's only when that walk went
-                    // through a trusted hop; from any other peer the
-                    // forwarded fields are the client's own words (T-17).
-                    let host = if proxy.trust_host && client.ingress() == IngressKind::Forwarded {
-                        forwarded::trusted_host(source, &raw)
-                    } else {
-                        None
-                    };
-                    let authority = host.or_else(|| raw.host());
-                    return Ok((
-                        HttpHead {
-                            raw,
-                            client,
-                            authority,
-                            h2_websocket: false,
-                        },
-                        client,
-                    ));
-                }
-                // A Unix socket peer has no address; it passed its credential
-                // check, so the walk starts from a trusted hop.
-                let unix = base.ingress() == IngressKind::Unix;
-                let peer = match base.peer() {
-                    Some(p) => Some(p),
-                    None if unix => None,
-                    None => return Err(ingress_error),
-                };
-                let rules = forwarded::Rules {
-                    source,
-                    trusted: &proxy.trusted,
-                    max_hops: proxy.max_hops,
-                    missing: proxy.missing,
-                    unknown: proxy.unknown,
-                    trust_scheme: proxy.trust_scheme,
-                    trust_host: proxy.trust_host,
-                };
-                let found = forwarded::resolve_from(
-                    peer.map(|p| p.ip()),
-                    peer.map_or(0, |p| p.port()),
-                    &rules,
-                    &raw,
-                )
-                .map_err(|_| ingress_error)?;
-                let client = if found.forwarded {
-                    base.behind_proxy(found.client, found.port, found.hops, IngressKind::Forwarded)
-                        .with_scheme(found.scheme.unwrap_or(cx.declared_scheme))
-                } else {
-                    base
-                };
-                let authority = found.host.or_else(|| raw.host());
-                Ok((
-                    HttpHead {
-                        raw,
-                        client,
-                        authority,
-                        h2_websocket: false,
-                    },
-                    client,
-                ))
-            }
-            ProxyKind::ProxyProtocol(_) => {
-                // The session built the client from net-io's PROXY facts.
-                let client = base;
-                let tlv = if proxy.trust_host {
-                    cx.proxy_facts
-                        .and_then(|f| f.authority())
-                        .filter(|a| forwarded::valid_authority(a.as_bytes()))
-                } else {
-                    None
-                };
-                Ok((
-                    HttpHead {
-                        raw,
-                        client,
-                        authority: tlv.or_else(|| raw.host()),
-                        h2_websocket: false,
-                    },
-                    client,
-                ))
-            }
-        }
+        // Behind a proxy: out of line, so the direct path stays small (D-154).
+        behind_proxy(raw, cx, base, proxy)
     }
 
     fn request<'a>(&self, head: HttpHead<'a>, body: &'a [u8]) -> HttpRequest<'a> {
@@ -1125,7 +1159,7 @@ impl Family for HttpFamily {
         Some(Box::new(OwnedRequest {
             head: Some(request.head.raw.to_owned()),
             client: request.head.client,
-            authority: request.head.authority.map(Box::from),
+            authority: request.head.authority().map(Box::from),
             body: Box::from(request.body),
         }))
     }
@@ -1249,21 +1283,39 @@ fn encode(
         });
     }
     let status = if parts.status == 0 { 200 } else { parts.status };
-    let mut fields: [(&str, &[u8]); MAX_FIELDS + 1] = [("", &[]); MAX_FIELDS + 1];
+    // Filling an array sized for `MAX_FIELDS` cost every reply about 570
+    // instructions (D-154); a reply with more than `INLINE_FIELDS` fields
+    // pays one allocation instead.
+    let wanted = parts.spans.len() + usize::from(parts.retry_after.is_some());
+    let mut inline: [(&str, &[u8]); INLINE_FIELDS] = [("", &[]); INLINE_FIELDS];
+    let mut spilled: Vec<(&str, &[u8])> = Vec::new();
+    let fields: &mut [(&str, &[u8])] = if wanted <= INLINE_FIELDS {
+        &mut inline
+    } else {
+        spilled.resize(wanted, ("", &[]));
+        &mut spilled
+    };
+    let internal = EngineError {
+        kind: RefusalKind::Internal,
+        status: 500,
+    };
     let mut n = 0;
     for &(ns, ne, vs, ve) in &parts.spans {
         let Ok(name) = core::str::from_utf8(&parts.names[ns as usize..ne as usize]) else {
-            return Err(EngineError {
-                kind: RefusalKind::Internal,
-                status: 500,
-            });
+            return Err(internal);
         };
-        fields[n] = (name, &parts.values[vs as usize..ve as usize]);
+        let Some(slot) = fields.get_mut(n) else {
+            return Err(internal);
+        };
+        *slot = (name, &parts.values[vs as usize..ve as usize]);
         n += 1;
     }
     let mut digits = [0u8; 20];
     if let Some(secs) = parts.retry_after {
-        fields[n] = ("retry-after", format_secs(secs, &mut digits));
+        let Some(slot) = fields.get_mut(n) else {
+            return Err(internal);
+        };
+        *slot = ("retry-after", format_secs(secs, &mut digits));
         n += 1;
     }
     let body: &[u8] = match parts.body_static {
@@ -1334,6 +1386,14 @@ pub trait HttpService: Send + Sync {
     fn done(&self, env: &Envelope, finished: &Finished) {
         let _ = (env, finished);
     }
+
+    /// Whether `done` reads [`Finished::replied_at`]. serve-net reads the
+    /// clock for it only when the service or the observer does (one clock
+    /// read a request, about 20 ns on Linux); otherwise it is `None`. The
+    /// default, `true`, keeps it.
+    fn reads_replied_at(&self) -> bool {
+        true
+    }
 }
 
 impl<S: HttpService> Service<HttpFamily> for S {
@@ -1349,6 +1409,9 @@ impl<S: HttpService> Service<HttpFamily> for S {
     }
     fn done(&self, env: &Envelope, finished: &Finished) {
         HttpService::done(self, env, finished);
+    }
+    fn reads_replied_at(&self) -> bool {
+        HttpService::reads_replied_at(self)
     }
 }
 
@@ -1495,6 +1558,10 @@ where
         (self.f)(request, reply);
         Outcome::Done
     }
+    /// A handler has no `done`.
+    fn reads_replied_at(&self) -> bool {
+        false
+    }
 }
 
 impl<F> fmt::Debug for Handler<F> {
@@ -1541,6 +1608,7 @@ mod tests {
                     raw,
                     client,
                     authority: Some("shop.example.com"),
+                    from_host: false,
                     h2_websocket: false,
                 },
                 body: &body,
@@ -1613,6 +1681,7 @@ mod tests {
                 raw,
                 client: ClientInfo::direct("127.0.0.1:4000".parse().unwrap(), false),
                 authority: Some("chat.example.com"),
+                from_host: false,
                 h2_websocket: false,
             };
             struct Quiet;

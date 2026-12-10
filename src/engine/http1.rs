@@ -168,6 +168,12 @@ impl Engine for Http1 {
     fn shrink_idle(&mut self) -> bool {
         self.conn.shrink_idle()
     }
+
+    /// An emptied `ServerConn` is a new one but for its reply count, which
+    /// serve-net does not read.
+    fn fresh_when_idle(&self) -> bool {
+        true
+    }
 }
 
 /// The fixed body of a refusal: the status and its reason phrase, never the

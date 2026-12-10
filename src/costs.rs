@@ -223,6 +223,9 @@ fn test_cost_connection_record_size() {
     let boxed = size_of::<crate::conn::Conn<crate::HttpFamily, Svc, crate::DefaultHooks>>();
     let engine = size_of::<<crate::HttpFamily as crate::engine::Family>::Engine>();
     eprintln!(
-        "connection record: {inline} bytes in net-io's slot, {boxed} bytes boxed (HTTP family, default hooks), of which the engine {engine}"
+        "connection record: {inline} bytes in net-io's slot, {boxed} bytes boxed (HTTP family, default hooks); the engine, {engine} more, in its own box while the connection is busy (D-155)"
     );
+    for (name, size) in crate::conn::record_pieces() {
+        eprintln!("  {name}: {size}");
+    }
 }

@@ -12,6 +12,8 @@ use std::sync::Arc;
 #[cfg(feature = "ws")]
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "ws")]
+use super::engine;
 use super::{Conn, Io, Step};
 #[cfg(feature = "ws")]
 use super::{Phase, State};
@@ -112,7 +114,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         self.out_sent = 0;
         if let Err(e) = shared
             .family
-            .upgrade(&mut self.engine, &target, unix, &mut self.out)
+            .upgrade(engine!(self), &target, unix, &mut self.out)
         {
             if e.kind == RefusalKind::Internal {
                 shared.observer.service_error(
@@ -133,7 +135,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         // leaves, and the HTTP refusal then goes out in its place.
         io.begin_reply();
         // The engine switched; what followed the request is the new protocol's.
-        let _ = self.engine.poll();
+        let _ = engine!(self).poll();
         let outbox = Arc::new(crate::ws::Outbox::new(
             io.waker(),
             self.connection,
@@ -141,7 +143,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         ));
         let mut link = WsLink::new(ws, max_pending, now, outbox);
         link.backlog
-            .extend_from_slice(self.engine.remaining_input());
+            .extend_from_slice(engine!(self).remaining_input());
         self.ws = Some(Box::new(link));
         self.state = State::Upgraded;
         self.upgraded_data(io, &[]).1
@@ -423,9 +425,9 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         self.shared
             .control
             .register_upgraded(self.connection, io.waker());
-        // The HTTP engine and the body buffer are not used again.
-        self.engine.reset();
-        let _ = self.engine.shrink_idle();
+        // The HTTP engine and the body buffer are not used again: the engine
+        // goes whole (D-155), its buffer zeroed first on a wiping profile.
+        self.engine = None;
         self.ex.body = Vec::new();
         let now = io.now();
         link.last_input = now;

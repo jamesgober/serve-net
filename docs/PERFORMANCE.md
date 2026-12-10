@@ -26,29 +26,33 @@ rustc 1.99.0. 2026-11-04.
 
 ## Request path (P-1, NFR-1)
 
-| Benchmark | Min | p10 |
+Measured in 0.12.0 with one binary that links 0.11.10 and 0.12.0 side by side and times them in
+alternating blocks of 10,000 requests on one pinned core, with http-net's `ServerConn` alone in the
+same process: the same keep-alive GET and 11-byte reply as `request/keep_alive_get`. Three runs,
+2026-12-10:
+
+| Build | Whole request, min / median | serve-net's own work, min / median |
 |---|---|---|
-| `request/keep_alive_get`: a keep-alive GET through serve-net and http-net, 11-byte reply | 264 ns | 268 ns |
-| `engine/http_net_alone_keep_alive_get`: http-net's `ServerConn` alone, the same request and reply | 92 ns | 93 ns |
-| serve-net's own work (the difference) | 172 ns | 175 ns |
-| `request/keep_alive_get_in_flight_shares`: with a profile `InFlightCap` of 64 | 266 ns | 270 ns |
-| `request/keep_alive_get_in_flight_shared_counter`: with a cap of 2 (one shared counter) | 257 ns | 261 ns |
+| 0.11.10 | 278 to 294 ns / 286 to 302 ns | 191 to 207 ns / 196 to 212 ns |
+| 0.12.0 | 204 to 206 ns / 212 to 215 ns | 118 to 119 ns / 122 to 125 ns |
+| http-net alone | 85 to 87 ns / 88 to 90 ns | |
 
-**Target: at most 150 ns. Not met: 172 ns, about 15% over.** The 0.6 pass took it from about 220 ns:
+**Target: at most 150 ns. Met: about 119 ns.** A run with 0.11.10 in both places differs by at most
+11 ns, so the gap is the change, not where the code sits. Separate runs of one build vary by 25 to
+50 ns on this machine (0.11.10 measured from 155 to 228 ns on one day), which is why the comparison
+is made inside one process. Instructions per request, read from the hardware counters: 6,563 in
+0.11.10, 5,499 in 0.12.0, of which http-net alone 3,132.
 
-| Change | Effect (min) | Security impact |
+| Change | Effect | Security impact |
 |---|---|---|
-| The request path borrows the server's shared state instead of cloning its `Arc` four times, and the tables twice | together with the next row, 308 ns to 267 ns for the whole request | none: the same state, read the same way. On many cores it also removes a cache line every worker wrote per request |
-| The clock read that times a service call runs in debug builds only, where its check runs | (above) | none: the check it served never ran in a release build |
-| The reply keeps its deferral link between calls instead of cloning it per call | not measurable (within noise) | none: the reply is reachable only inside `call`, and a deferral still takes the link |
+| `Finished::replied_at`, the one clock read of a request, is taken only when the service or the observer reads it (`reads_replied_at`, `true` by default; `false` for `handler` and `NoObserver`) | about 20 ns a request where nothing reads it | none: a service or observer that reads the time gets it as before |
+| The head view is built inline, with the proxy paths out of line: called out of line, the head's halves were written as two words and read back as one, a store-forwarding stall in each of the two views per request | about 8% of the request's cycles | none: the same checks on the same head |
+| The view reads `Host` when a service asks for the authority, not on every view | about 100 instructions a view | none: the same value; the TLS name check still reads it on a connection with a server name |
+| Reply fields are written from a list of 16 on the stack instead of an array of 65 filled per reply | about 570 instructions a reply; a reply with more than 16 fields takes one allocation | none: the same fields, the same 64-field limit |
 
-Tried and dropped: a smaller field array for replies with few fields (no measurable change).
-
-What remains, and the plan: one real clock read per request for `Finished::replied_at` (about 20 ns on
-this machine, kept because a cached time would make every quick reply look instant), the reply built
-through `HttpReply` and re-encoded, the second view of the head for the call, the per-worker counters,
-and the test transport's copy. Closing the gap needs a profile on a Linux host with `perf`, which this
-machine does not have; it is in the v0.11.x performance pass (`dev/ROADMAP.md`).
+Earlier, in 0.6: the request path borrows the server's shared state instead of cloning its `Arc`s
+(308 ns to 267 ns for the whole request), the debug-only clock read for a service call, and the
+reply's deferral link kept between calls.
 
 ## Defences (section 10.3)
 
@@ -132,13 +136,21 @@ more push into net-io per reply.
 
 ## Idle memory (P-5, NFR-3)
 
-About 3.1 KB per idle keep-alive connection on Linux and 3.3 KB on Windows on the reactor (D-094,
-D-109, D-128), enforced by `tests/idle.rs` in CI with 10,000 connections at 4 KiB on every platform.
-Met everywhere since 0.11, when the per-connection state moved behind one box (D-128): net-io keeps
-sessions in a slot vector that grows by doubling, so a session stored inline cost up to twice its size. The connection
-record itself is 1,416 bytes for the HTTP family: 64 in net-io's slot and 1,352 boxed, of which http-net's engine
-state is 536 (`test_cost_connection_record_size`, D-149). The idle trim (D-087) releases the engine, output, body, and reply buffers after a
-quiet second, on net-io 0.6.1 or later, which returns the buffer a timer callback held.
+About 2.6 KB per idle keep-alive connection on Linux from 0.12.0 (3.1 KB in 0.11; Windows and macOS
+in the CI idle job), enforced by `tests/idle.rs` in CI with 10,000 connections at 4 KiB on every
+platform. Met everywhere since 0.11, when the per-connection state moved behind one box (D-128): net-io
+keeps sessions in a slot vector that grows by doubling, so a session stored inline cost up to twice
+its size. The connection record is 824 bytes boxed for the HTTP family and 64 to 72 in net-io's slot
+(`test_cost_connection_record_size`). http-net's engine state, 536 bytes, is in its own box, made at
+the first byte that needs it and dropped when the connection goes idle or switches protocol (D-155);
+before 0.12.0 it was part of the record (1,416 bytes then). The idle trim (D-087) releases the engine,
+output, body, and reply buffers after a quiet second, on net-io 0.6.1 or later, which returns the
+buffer a timer callback held.
+
+| 10,000 idle connections, Linux | Bytes per connection |
+|---|---|
+| 0.11.10 | 3,144 |
+| 0.12.0 | 2,616 |
 
 ## WebSocket memory and message cost (D-079, D-145)
 
@@ -188,7 +200,7 @@ benchmark connection comes from 127.0.0.1; no errors on either side.
 
 **Not met: serve-net is level with hyper to 9% behind it, against a target of 20% ahead.** The gap
 grows with concurrency and pipelining, which points at per-request work on the worker rather than
-the transport: the request path (172 ns of serve-net's own work against 150 ns) and the reply's
+the transport: the request path (172 ns of serve-net's own work against 150 ns then; about 119 ns from 0.12.0) and the reply's
 copy of a static body into the output buffer are the first two items of the pre-1.0 performance
 pass. The pinned run on the development host waits for a quiet window: other work held the machine
 at full load through 0.7. NFR-5 is a 1.0 blocker (`docs/STABILITY-1.0.md`).

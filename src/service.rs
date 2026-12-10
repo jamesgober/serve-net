@@ -189,6 +189,8 @@ pub struct Finished {
     pub head_at: Instant,
     /// When admission admitted it.
     pub admitted_at: Option<Instant>,
-    /// When the reply was handed to the transport.
+    /// When the reply was handed to the transport. `None` when neither the
+    /// service nor the observer reads it (their `reads_replied_at`), which
+    /// saves the request's one clock read.
     pub replied_at: Option<Instant>,
 }
