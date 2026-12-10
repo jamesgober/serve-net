@@ -13,6 +13,24 @@
 
 ---
 
+## [0.12.2] - 2026-12-10
+
+### Fixed
+
+- Over HTTP/2, a deferred reply could wake the wrong stream when several
+  streams were deferred at once, and the stream it belonged to waited until
+  `reply_timeout` and was answered 503. Every deferral on a connection now
+  has its own number, across requests and streams.
+
+### Changed
+
+- An idle keep-alive connection gives back its request state (the
+  envelope, the body, the reply data) with its other buffers after a quiet
+  second, and an HTTP/2 connection no longer holds one it never used: about
+  2,160 bytes per idle connection on Linux, down from 2,616.
+
+---
+
 ## [0.12.1] - 2026-12-10
 
 ### Changed
@@ -990,7 +1008,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.2...HEAD
+[0.12.2]: https://github.com/jamesgober/serve-net/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/jamesgober/serve-net/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/jamesgober/serve-net/compare/v0.11.10...v0.12.0
 [0.11.10]: https://github.com/jamesgober/serve-net/compare/v0.11.9...v0.11.10

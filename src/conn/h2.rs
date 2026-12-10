@@ -368,17 +368,21 @@ mod imp {
             let limits = self.limits();
             let shared = &*self.shared;
             let tables = &*self.tables;
-            let compiled = tables.profiles.compiled(self.ex.env.profile);
+            let compiled = tables.profiles.compiled(self.facts.profile);
             let default_policy = compiled.map_or(
                 BodyPolicy::Buffer {
                     max: limits.max_body,
                 },
                 |c| c.body,
             );
-            let mut ex = link
-                .spare
-                .pop()
-                .unwrap_or_else(|| Exchange::new(self.ex.env.clone(), shared.family.new_parts()));
+            let mut ex = link.spare.pop().unwrap_or_else(|| {
+                let env = crate::conn::fresh_envelope(
+                    self.facts,
+                    (self.connection, self.client, self.accepted_at),
+                    &self.tls,
+                );
+                Exchange::new(env, shared.family.new_parts())
+            });
             let decided = {
                 let listener = tables.listeners.get(self.listener).and_then(Option::as_ref);
                 let cx = HeadContext {
@@ -694,8 +698,15 @@ mod imp {
             let shared = &*self.shared;
             let st = link.streams.get_mut(&id)?;
             let (connection, wipe) = (self.connection, self.wipe);
-            st.ex
-                .ready_reply(shared, || io.waker(), connection, wipe, streaming);
+            self.generation = self.generation.wrapping_add(1);
+            st.ex.ready_reply(
+                self.generation,
+                shared,
+                || io.waker(),
+                connection,
+                wipe,
+                streaming,
+            );
             // Streaming stays on the worker: its calls share the stream's state.
             let job = if streaming || chunk.is_some() {
                 st.ex.reply.job.take()

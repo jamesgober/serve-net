@@ -707,16 +707,16 @@ fn test_loopback_silent_connections_inside_the_grace_are_kept() {
     use serve_net::{Limits, ListenerSpec, Server};
     let server = Server::builder()
         .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
-        .limits(
-            Limits::new()
-                .max_connections(4)
-                .silent_grace(Some(Duration::from_millis(600))),
-        )
+        .limits(Limits::new().max_connections(4).silent_grace(Some(GRACE)))
         .serve(serve_net::handler(|_req, reply| {
             reply.text(200, "ok");
         }))
         .unwrap();
+    // Long enough that a loaded machine opens the four and the fifth well
+    // inside it.
+    const GRACE: Duration = Duration::from_secs(3);
     let addr = server.local_addr().unwrap();
+    let started = std::time::Instant::now();
     let mut held = silent(&server, addr, 4);
     let mut c = connect(addr);
     let busy = exchange(&mut c, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -726,8 +726,9 @@ fn test_loopback_silent_connections_inside_the_grace_are_kept() {
     for h in &mut held {
         assert!(!closed_within(h, Duration::from_millis(20)));
     }
-    // As a client honouring retry-after would.
-    std::thread::sleep(Duration::from_secs(1));
+    assert!(started.elapsed() < GRACE, "the setup outran the grace");
+    // A retry once the silent connections are past their grace.
+    std::thread::sleep((started + GRACE + Duration::from_millis(100)) - std::time::Instant::now());
     let mut retry = connect(addr);
     let a = exchange(&mut retry, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
     assert!(a.starts_with("HTTP/1.1 200"), "{a}");

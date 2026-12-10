@@ -12,11 +12,11 @@ use std::sync::Arc;
 #[cfg(feature = "ws")]
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "ws")]
-use super::engine;
 use super::{Conn, Io, Step};
 #[cfg(feature = "ws")]
 use super::{Phase, State};
+#[cfg(feature = "ws")]
+use super::{engine, ex};
 #[cfg(feature = "ws")]
 use crate::engine::{Engine, RefusalKind};
 use crate::engine::{Family, Service};
@@ -91,11 +91,11 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         let tables = Arc::clone(&self.tables);
         let Some(compiled) = tables
             .profiles
-            .compiled(ws.profile.unwrap_or(self.ex.env.profile))
+            .compiled(ws.profile.unwrap_or(self.facts.profile))
         else {
             shared
                 .observer
-                .service_error(&self.ex.env, "upgrade to a profile that does not exist");
+                .service_error(&ex!(self).env, "upgrade to a profile that does not exist");
             self.end = Some(EndReason::Refused);
             return self.refuse(
                 io,
@@ -118,7 +118,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         {
             if e.kind == RefusalKind::Internal {
                 shared.observer.service_error(
-                    &self.ex.env,
+                    &ex!(self).env,
                     "an upgrade the request did not offer, or a subprotocol it did not offer",
                 );
                 self.end = Some(EndReason::Refused);
@@ -127,9 +127,10 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             }
             return self.refuse(io, e.kind, e.status, None, RequestEnd::Refused(e.kind));
         }
-        if let Some(r) = self.ex.request.as_mut() {
+        let sent = self.out.len() as u64;
+        if let Some(r) = self.request_mut() {
             r.status = Some(101);
-            r.bytes_out += self.out.len() as u64;
+            r.bytes_out += sent;
         }
         // The 101 is a reply: a gate may still deny it until its first byte
         // leaves, and the HTTP refusal then goes out in its place.
@@ -262,7 +263,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         self.shared.control.unregister_upgraded(self.connection);
         link.outbox.close(self.wipe);
         if link.opened {
-            link.service.closed(&self.ex.env, link.code);
+            link.service.closed(&ex!(self).env, link.code);
         }
         link.release(self.wipe);
     }
@@ -284,12 +285,12 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             self.out.clear(self.wipe);
             self.out.shrink(0);
             self.out_sent = 0;
-            if self.ex.request.is_some() {
+            if self.in_request() {
                 io.set_phase(Phase::Sending);
                 return (0, Step::Write);
             }
         }
-        if self.ex.request.is_some() {
+        if self.in_request() {
             self.finish_request(RequestEnd::Upgraded);
             self.ws_open(io, link);
         }
@@ -428,7 +429,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         // The HTTP engine and the body buffer are not used again: the engine
         // goes whole (D-155), its buffer zeroed first on a wiping profile.
         self.engine = None;
-        self.ex.body = Vec::new();
+        ex!(self).body = Vec::new();
         let now = io.now();
         link.last_input = now;
         link.timer = now + link.interval;
@@ -443,18 +444,18 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     pub(super) fn ws_announce(&mut self, link: &mut WsLink) {
         let shared = Arc::clone(&self.shared);
         let conn = UpgradedConn {
-            env: self.ex.env.clone(),
+            env: ex!(self).env.clone(),
             protocol: "websocket",
             subprotocol: link.subprotocol,
         };
         let catch = shared.catch_panics;
         if catch {
-            let env = &self.ex.env;
+            let env = &ex!(self).env;
             if catch_unwind(AssertUnwindSafe(|| shared.service.upgraded(env, conn))).is_err() {
                 self.ws_panicked(link);
             }
         } else {
-            shared.service.upgraded(&self.ex.env, conn);
+            shared.service.upgraded(&ex!(self).env, conn);
         }
         if link.finish || link.conn.state() != ws_net::State::Open {
             // `upgraded` panicked: the socket closes without `opened`.
@@ -462,7 +463,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         }
         // From here `closed` follows, whatever `opened` does.
         link.opened = true;
-        let env = &self.ex.env;
+        let env = &ex!(self).env;
         let mut wc = WebSocketConn {
             conn: &mut link.conn,
             max_pending: link.max_pending,
@@ -574,7 +575,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         let critical = self
             .tables
             .profiles
-            .compiled(self.ex.env.profile)
+            .compiled(self.facts.profile)
             .is_some_and(|c| c.profile.critical);
         let refused = match self.checkpoint() {
             ControlState::Draining | ControlState::Stopping => {
@@ -585,7 +586,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 self.end = Some(EndReason::Shed);
                 Some((ws_net::CloseCode::TRY_AGAIN_LATER, "try again later"))
             }
-            ControlState::Shed { from_lane } if self.ex.env.lane >= from_lane => {
+            ControlState::Shed { from_lane } if ex!(self).env.lane >= from_lane => {
                 self.end = Some(EndReason::Shed);
                 Some((ws_net::CloseCode::TRY_AGAIN_LATER, "try again later"))
             }
@@ -599,7 +600,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         match self
             .shared
             .checkpoint
-            .check(&self.ex.env, CheckpointAt::BeforeDispatch)
+            .check(&ex!(self).env, CheckpointAt::BeforeDispatch)
         {
             Verdict::Pass => Gate::Deliver,
             Verdict::Deny { .. } => {
@@ -636,7 +637,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 outbox,
             };
             let service = &**service;
-            let env = &self.ex.env;
+            let env = &ex!(self).env;
             if catch {
                 catch_unwind(AssertUnwindSafe(|| service.message(env, message, &mut wc))).is_err()
             } else {
@@ -653,7 +654,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     fn ws_panicked(&mut self, link: &mut WsLink) {
         self.shared
             .observer
-            .service_error(&self.ex.env, "the service panicked");
+            .service_error(&ex!(self).env, "the service panicked");
         self.end = Some(EndReason::ServicePanic);
         self.ws_close(link, ws_net::CloseCode::INTERNAL_ERROR, "");
         link.timer = Instant::now() + CLOSE_WAIT;

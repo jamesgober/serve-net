@@ -36,8 +36,11 @@ pub(crate) struct Exchange<F: Family> {
     pub(crate) reply: Reply<F>,
     /// Made at the first deferral and kept for the exchange's life.
     pub(crate) defer: Option<Arc<DeferSlot<F::Parts>>>,
-    /// Counts dispatches: a deferral is woken by the generation it was
-    /// made in, so a stale completion is told apart.
+    /// The generation of this exchange's latest dispatch, from its
+    /// connection's counter, which never repeats on a connection: a
+    /// deferral is woken by the generation it was made in, so a stale
+    /// completion is told apart, from an earlier request, from another
+    /// HTTP/2 stream, and from an exchange the idle trim dropped.
     pub(crate) generation: u64,
     /// This exchange holds one of its worker's parked-request places.
     pub(crate) parked: bool,
@@ -136,20 +139,22 @@ pub(crate) fn call<F: Family, S: Service<F>, H: Hooks>(
 }
 
 impl<F: Family> Exchange<F> {
-    /// Readies the reply for a dispatch: the next generation, the deferral
+    /// Readies the reply for a dispatch: its `generation` (the connection's
+    /// next, never one this connection used before), the deferral
     /// link (the slot is made once per exchange, and the reply keeps its
     /// link between calls, so only a deferral, which moves the link into its
     /// token, costs a clone), and the parts cleared, or moved to the next
     /// part of a streamed reply.
     pub(crate) fn ready_reply<S: Service<F>, H: Hooks>(
         &mut self,
+        generation: u64,
         shared: &Shared<F, S, H>,
         waker: impl FnOnce() -> Arc<dyn Waker>,
         connection: ConnectionId,
         wipe: bool,
         streaming: bool,
     ) {
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = generation;
         match self.reply.link.as_mut() {
             Some(link) => link.generation = self.generation,
             None => {

@@ -120,7 +120,7 @@ fn test_idle_trim_keeps_the_connection_and_frees_its_buffers() {
     assert_eq!(io.phase, Phase::Idle);
     assert_eq!(io.deadline, None, "the trim does not re-arm");
     assert_eq!(c.out.capacity(), 0);
-    assert_eq!(c.ex.body.capacity(), 0);
+    assert!(c.ex.is_none(), "the trim drops the exchange");
     // The next request is served as before.
     io.written.clear();
     let _ = c.on_data(&mut io, GET);
@@ -550,6 +550,55 @@ fn test_deferred_reply_completed_from_another_thread() {
 }
 
 #[test]
+fn test_deferral_generation_never_repeats_after_the_idle_trim() {
+    // The idle trim drops the exchange; the next one continues the
+    // connection's generations, so an earlier token's wake never matches a
+    // later deferral (D-160).
+    let (shared, _) = shared(
+        Later(Mutex::new(None)),
+        Profile::new(ProfileId(0)),
+        None,
+        Scheme::Http,
+    );
+    let mut io = SimIo::new(Instant::now());
+    let mut c = Conn::new(
+        shared.clone(),
+        0,
+        io.connection,
+        ClientInfo::direct("127.0.0.1:1".parse().unwrap(), false),
+        io.now,
+        io.worker,
+    );
+    assert!(c.ex.is_none(), "a new connection holds no exchange");
+    c.on_open(&mut io, false);
+    let mut seen = Vec::new();
+    for round in 0..3 {
+        let (_, step) = c.on_data(&mut io, GET);
+        assert!(matches!(step, Step::Park { .. }), "round {round}");
+        // A wake with any generation given out before is ignored.
+        for &old in &seen {
+            assert!(matches!(
+                c.on_wake(&mut io, crate::reply::WAKE_REPLY, old),
+                Step::Park { .. }
+            ));
+        }
+        let mut token = shared.service.0.lock().unwrap().take().unwrap();
+        token.reply().text(200, "later");
+        token.complete().map_err(|_| ()).unwrap();
+        let (tok, val) = io.take_wake().unwrap();
+        assert!(seen.iter().all(|&g| g < val), "{val} after {seen:?}");
+        seen.push(val);
+        assert_eq!(c.on_wake(&mut io, tok, val), Step::Read);
+        io.advance(super::IDLE_TRIM_AFTER);
+        assert_eq!(c.on_timeout(&mut io, Timeout::Exchange), Step::Read);
+        assert!(c.ex.is_none(), "the trim drops the exchange");
+    }
+    let r = replies(&io.written);
+    assert_eq!(r.len(), 3);
+    assert!(r.iter().all(|r| r.status == 200 && r.body == b"later"));
+}
+
+#[test]
 fn test_deferred_deadline_refusal_and_late_complete_expired() {
     // T-26.
     let (shared, _) = shared(
@@ -828,7 +877,7 @@ fn test_wipe_buffers_pool_holds_only_zeroes() {
         &mut io,
         b"POST /s HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\nsecret",
     );
-    assert!(c.ex.body.is_empty());
+    assert!(c.ex.as_ref().unwrap().body.is_empty());
     assert!(c.out.is_empty());
 }
 

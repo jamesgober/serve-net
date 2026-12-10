@@ -136,14 +136,16 @@ more push into net-io per reply.
 
 ## Idle memory (P-5, NFR-3)
 
-About 2.6 KB per idle keep-alive connection on Linux from 0.12.0 (3.1 KB in 0.11; Windows and macOS
+About 2.2 KB per idle keep-alive connection on Linux from 0.12.2 (2.6 KB in 0.12.0, 3.1 KB in 0.11; Windows and macOS
 in the CI idle job), enforced by `tests/idle.rs` in CI with 10,000 connections at 4 KiB on every
 platform. Met everywhere since 0.11, when the per-connection state moved behind one box (D-128): net-io
 keeps sessions in a slot vector that grows by doubling, so a session stored inline cost up to twice
-its size. The connection record is 824 bytes boxed for the HTTP family and 64 to 72 in net-io's slot
+its size. The connection record is 368 bytes boxed for the HTTP family and 64 to 72 in net-io's slot
 (`test_cost_connection_record_size`). http-net's engine state, 536 bytes, is in its own box, made at
 the first byte that needs it and dropped when the connection goes idle or switches protocol (D-155);
-before 0.12.0 it was part of the record (1,416 bytes then). The idle trim (D-087) releases the engine,
+before 0.12.0 it was part of the record (1,416 bytes then). The request's own state (the envelope,
+the body, the reply data, the deferral slot: 504 bytes) is in a box of its own too, made at the first
+request and dropped with the engine when the connection goes idle (D-160); 824 bytes boxed in 0.12.0. The idle trim (D-087) releases the engine,
 output, body, and reply buffers after a quiet second, on net-io 0.6.1 or later, which returns the
 buffer a timer callback held.
 
@@ -151,6 +153,7 @@ buffer a timer callback held.
 |---|---|
 | 0.11.10 | 3,144 |
 | 0.12.0 | 2,616 |
+| 0.12.2 | 2,160 |
 
 ## WebSocket memory and message cost (D-079, D-145)
 
