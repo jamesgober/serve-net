@@ -58,6 +58,17 @@ pub trait Engine: Send + 'static {
     /// Writes a refusal in the protocol's terms. Never fails: an engine that
     /// cannot write one writes nothing and the connection closes.
     fn refuse(&mut self, refusal: &Refusal, out: &mut OutBuf);
+    /// Writes a refusal that leaves the connection open for the next
+    /// request, when the protocol allows it: no body of the current request
+    /// is still to come, and the connection can carry another request.
+    /// Returns `false`, having written nothing, when it cannot; serve-net
+    /// then writes [`refuse`](Self::refuse) and closes. Used for an
+    /// admission shed that did not ask to close (0.12.6). The default never
+    /// keeps the connection.
+    fn refuse_keeping(&mut self, refusal: &Refusal, out: &mut OutBuf) -> bool {
+        let _ = (refusal, out);
+        false
+    }
     /// The next reply carries the close signal and ends the connection.
     fn close_after_reply(&mut self);
     /// Whether the connection can carry another request after the current one.

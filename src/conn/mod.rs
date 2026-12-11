@@ -1552,7 +1552,13 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 retry_after,
                 end,
                 reason,
+                keep,
             } => {
+                if keep {
+                    if let Some(step) = self.refuse_keeping(io, kind, status, retry_after, end) {
+                        return Some(step);
+                    }
+                }
                 self.end = Some(reason);
                 return Some(self.refuse(io, kind, status, retry_after, end));
             }
@@ -2001,6 +2007,62 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         io.set_exchange_deadline(None);
         io.begin_reply();
         self.flush(io)
+    }
+
+    /// Writes a refusal for the current request and keeps the connection for
+    /// the next one, as a reply would: an admission shed that did not ask to
+    /// close (D-169). `None`, having written nothing, when the connection
+    /// must close instead: a body still to come, keep-alive off or used up,
+    /// a drain, a shed lane, or the pressure at which every reply closes.
+    fn refuse_keeping<I: Io>(
+        &mut self,
+        io: &mut I,
+        kind: RefusalKind,
+        status: u16,
+        retry_after: Option<Duration>,
+        end: RequestEnd,
+    ) -> Option<Step> {
+        let k = self.keep_alive();
+        let now = io.now();
+        let pressured = !k.under_pressure.is_zero()
+            && self.shared.adaptive_keep_alive
+            && io.pressure() >= PRESSURE_CLOSE;
+        let control = self.checkpoint();
+        if self.reply_stream
+            || !k.on
+            || u64::from(self.seq) >= u64::from(k.max_requests)
+            || now.saturating_duration_since(self.accepted_at) >= k.max_age
+            || io.draining()
+            || pressured
+            || control != ControlState::Normal
+        {
+            return None;
+        }
+        self.out.clear(self.wipe);
+        self.out_sent = 0;
+        self.tail = None;
+        let refusal = Refusal {
+            kind,
+            status,
+            retry_after,
+        };
+        if !engine!(self).refuse_keeping(&refusal, &mut self.out) {
+            self.out.clear(self.wipe);
+            return None;
+        }
+        let n = self.out.len() as u64;
+        if let Some(r) = self.request_mut() {
+            r.status = Some(status);
+            r.bytes_out = n;
+        }
+        let draining = self.draining_now(io);
+        self.count(io, Count::Refused { kind, draining });
+        self.finish_request(end);
+        self.closing_after_write = false;
+        self.state = State::Writing;
+        io.set_exchange_deadline(None);
+        io.begin_reply();
+        Some(self.flush(io))
     }
 
     /// Writes a refusal for the current request (which reached `head`) and closes.

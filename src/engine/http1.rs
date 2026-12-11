@@ -27,6 +27,44 @@ impl Http1 {
             dates: http_net::DateCache::new(),
         }
     }
+
+    /// Writes `refusal` as the answer to the current request, with the close
+    /// signal or without; false when http-net has no request to answer.
+    fn write_refusal(&mut self, refusal: &Refusal, close: bool, out: &mut OutBuf) -> bool {
+        let status = refusal_status(refusal);
+        let body = refusal_body(status);
+        let mut digits = [0u8; 20];
+        let retry = refusal
+            .retry_after
+            .map(|d| format_u64(d.as_secs().max(1), &mut digits));
+        let with_retry: [(&str, &[u8]); 2] = [
+            ("content-type", b"text/plain; charset=utf-8"),
+            ("retry-after", retry.unwrap_or(b"")),
+        ];
+        let fields: &[(&str, &[u8])] = if retry.is_some() {
+            &with_retry
+        } else {
+            &with_retry[..1]
+        };
+        let mut head = ResponseHeadRef::new(status, fields, OutgoingBody::Full(body.len() as u64));
+        head.close = close;
+        match self.conn.write_head(&head, None, out) {
+            Ok(http_net::BodyPlan::Raw) => {
+                out.push(body);
+                true
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+}
+
+fn refusal_status(refusal: &Refusal) -> u16 {
+    if (400..=599).contains(&refusal.status) {
+        refusal.status
+    } else {
+        500
+    }
 }
 
 impl core::fmt::Debug for Http1 {
@@ -110,38 +148,39 @@ impl Engine for Http1 {
     }
 
     fn refuse(&mut self, refusal: &Refusal, out: &mut OutBuf) {
-        let status = if (400..=599).contains(&refusal.status) {
-            refusal.status
-        } else {
-            500
-        };
-        let body = refusal_body(status);
-        let mut digits = [0u8; 20];
-        let retry = refusal
-            .retry_after
-            .map(|d| format_u64(d.as_secs().max(1), &mut digits));
-        let with_retry: [(&str, &[u8]); 2] = [
-            ("content-type", b"text/plain; charset=utf-8"),
-            ("retry-after", retry.unwrap_or(b"")),
-        ];
-        let fields: &[(&str, &[u8])] = if retry.is_some() {
-            &with_retry
-        } else {
-            &with_retry[..1]
-        };
-        let mut head = ResponseHeadRef::new(status, fields, OutgoingBody::Full(body.len() as u64));
-        head.close = true;
         self.conn.set_keep_alive(false);
         let start = out.len();
-        match self.conn.write_head(&head, None, out) {
-            Ok(http_net::BodyPlan::Raw) => out.push(body),
-            Ok(_) => {}
-            Err(_) => {
-                // No request to answer (a head that never completed, a cap
-                // refusal before any byte): write the bytes directly.
-                out.bytes.truncate(start);
-                raw_refusal(status, retry, body, out);
-            }
+        if !self.write_refusal(refusal, true, out) {
+            // No request to answer (a head that never completed, a cap
+            // refusal before any byte): write the bytes directly.
+            out.bytes.truncate(start);
+            let status = refusal_status(refusal);
+            let mut digits = [0u8; 20];
+            let retry = refusal
+                .retry_after
+                .map(|d| format_u64(d.as_secs().max(1), &mut digits));
+            raw_refusal(status, retry, refusal_body(status), out);
+        }
+    }
+
+    fn refuse_keeping(&mut self, refusal: &Refusal, out: &mut OutBuf) -> bool {
+        // A body still to come would have to be read or the connection
+        // closed: only a request without one keeps it.
+        let bodiless = self.conn.request().is_some_and(|h| {
+            matches!(
+                h.framing(),
+                http_net::BodyFraming::None | http_net::BodyFraming::Length(0)
+            )
+        });
+        if !bodiless || !self.conn.keep_alive() {
+            return false;
+        }
+        let start = out.len();
+        if self.write_refusal(refusal, false, out) {
+            true
+        } else {
+            out.bytes.truncate(start);
+            false
         }
     }
 

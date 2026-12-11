@@ -208,6 +208,42 @@ copy of a static body into the output buffer are the first two items of the pre-
 pass. The pinned run on the development host waits for a quiet window: other work held the machine
 at full load through 0.7. NFR-5 is a 1.0 blocker (`docs/STABILITY-1.0.md`).
 
+## Overload on the reactor (NFR-6, P-6, P-7)
+
+`compare reactor-overload` (in `compare/`, not part of the crate) runs the reactor with a service
+that answers every request after 2 ms through a reply token completed on a timer thread, as a
+service waiting on storage would, under `Budget::max_in_flight(64)`: the cap admits 32,000 requests
+a second. Its load generator is open loop (`compare open`): each load thread owns a share of the
+rate, and a request goes out at its slot whether or not earlier ones were answered, on a connection
+with nothing outstanding when one of the thread's has none, else pipelined. Latency counts from the
+slot, so a stall is not hidden by a generator that waits for it, and the lag from slot to write is
+reported so a run where the generator fell behind shows. 1,024 keep-alive connections; refused
+clients ask again at once, ignoring `Retry-After`. Unloaded is half the cap's rate, overload ten
+times it. Server on CPUs 0-7, generator (16 threads) on 8-31, Linux under WSL2, three rounds of 10 s
+after 2 s of warm-up, the 0.12.6 binary run twice for the A/A spread.
+
+| | 0.12.5 | 0.12.6 (run 1) | 0.12.6 (run 2) |
+|---|---|---|---|
+| Unloaded p99 (2 ms service) | 2.29 to 3.60 ms | 2.29 ms | 2.29 ms |
+| Admitted p99 at 10x | 19.4 to 21.0 ms | 2.75 to 3.34 ms | 2.75 to 3.28 ms |
+| Admitted p99 at 10x over unloaded (P-7, at most 2) | 8.44 (5.82 to 8.46) | 1.23 (1.20 to 1.46) | 1.29 (1.20 to 1.43) |
+| Requests admitted at 10x | about 22,900 a second | about 29,300 a second | about 29,300 a second |
+| Lost on closed connections | about 135,000 a second | none | none |
+| Server CPU per refusal | 31.7 us (31.4 to 33.3) | 9.75 us (9.51 to 9.84) | 9.72 us (9.71 to 10.09) |
+| of which user time | 7.5 us | 3.96 us | 3.43 us |
+| Server CPUs busy at 10x | 6.9 of 8 | 4.9 of 8 | 4.9 of 8 |
+
+CPU per refusal is the overload phase's server CPU less what the admitted requests cost in the
+unloaded phase, over the refusals. Before 0.12.6 every busy refusal closed the connection
+(`dev/PLAN.md` D-169), so the refused client's next request was a new connection and the requests it
+had pipelined were lost: the server spent most of the overload on connection set-up and tear-down,
+and the admitted requests waited behind it. P-7 is met. P-6's 2 us per refusal [est.] is not: about
+6 us is the kernel's two loopback system calls per refusal (a read, and a write that delivers to the
+generator on the same machine), and 3.4 to 4 us is user time, which the performance pass profiles
+next. At half the cap's rate 2% to 4% of requests are refused: `InFlightCap` gives each of the 8
+workers a share of 8 against an average of 4 in flight, and with arrivals from many independent
+clients a worker's count passes 8 about that often.
+
 ## Overload on the blocking pool (NFR-6, T-24)
 
 `compare overload` (in `compare/`, not part of the crate) runs the blocking pool at its default size,
@@ -238,7 +274,6 @@ tear-down and the hand-off to a thread; the canned 503 is a small part of the us
 
 | Target | Why | When |
 |---|---|---|
-| P-6, P-7, NFR-6 on the reactor: request refusal cost and admitted p99 under 10x overload | the overload tool's clients are a thread each, which cannot offer ten times a reactor's capacity from one machine; it needs an open-loop generator | with the competitor runs |
 | Idea I-6: a damper while refusing | measured on the overload benchmark | with P-6 |
 | P-12: the blocking driver against http-net's blocking server | needs a load generator | with the competitor runs |
 | P-13, NFR-4: idle wake-ups | needs a wake-up counter from net-io | 0.7 soak |
