@@ -13,6 +13,22 @@
 
 ---
 
+## [0.12.7] - 2026-12-11
+
+### Fixed
+- `InFlightCap` no longer refuses requests while a profile has room. Each
+  worker had a fixed share of a profile cap, so a worker whose requests
+  bunched refused while others sat idle: with a cap of 64 over 8 workers it
+  refused 2% of requests at half the cap's rate and 19% at 0.9 of it. Now a
+  profile cap of at least 64 per worker keeps half of an even split on each
+  worker and the rest on one counter the workers share, borrowed from once a
+  worker's half is full; a smaller cap uses the shared counter alone. The cap
+  is still exact. Measured with an open-loop load, nothing is refused at half
+  or 0.7 of the cap's rate, and at 0.9 of it no more than a single shared
+  counter refuses (about 0.1% at 8 per worker, none at 64).
+
+---
+
 ## [0.12.6] - 2026-12-11
 
 ### Fixed
@@ -1096,7 +1112,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.6...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.7...HEAD
+[0.12.7]: https://github.com/jamesgober/serve-net/compare/v0.12.6...v0.12.7
 [0.12.6]: https://github.com/jamesgober/serve-net/compare/v0.12.5...v0.12.6
 [0.12.5]: https://github.com/jamesgober/serve-net/compare/v0.12.4...v0.12.5
 [0.12.4]: https://github.com/jamesgober/serve-net/compare/v0.12.3...v0.12.4

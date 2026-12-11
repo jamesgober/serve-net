@@ -80,16 +80,28 @@ struct WorkerShard {
 }
 
 /// How one profile's cap is enforced, packed in one word so a reload can
-/// replace it while workers read it: the kind in the top bits, then for
-/// [`CAP_SHARES`] the floor share (low 32 bits) and the number of workers that
-/// take one more (the next 16), and for [`CAP_SHARED`] the cap.
+/// replace it while workers read it: the kind in the top bits, the cap in the
+/// low 32, and for [`CAP_SHARES`] each worker's local share in the 30 between.
 const CAP_KIND_SHIFT: u32 = 62;
 /// No cap of its own.
 const CAP_NONE: u64 = 0;
-/// Per-worker shares: `floor`, plus one on the first `rest` workers.
+/// A local share on each worker, counted without a read-modify-write, and an
+/// overflow of what the shares leave of the cap, on the profile's shared
+/// counter, that a worker borrows from once its local share is full.
 const CAP_SHARES: u64 = 1;
-/// One shared counter (small caps, where shares would be unfair).
+/// One shared counter: caps under [`SHARES_MIN`] per worker, where a worker's
+/// count falls below its local half often enough that the slots it leaves
+/// idle refuse requests the server has room for.
 const CAP_SHARED: u64 = 2;
+/// The smallest cap per worker kept in local shares. At 0.9 of a cap's rate
+/// a worker's count swings by about the square root of its share, so a half
+/// of 32 or more is rarely left idle; measured with an open-loop load, 8 per
+/// worker refused 6% of requests where one shared counter refused 0.1%, and 64
+/// per worker refused none, as one counter did.
+const SHARES_MIN: u64 = 64;
+/// Where the local share sits in a [`CAP_SHARES`] word, and its largest value.
+const LOCAL_SHIFT: u32 = 32;
+const LOCAL_MAX: u32 = (1 << 30) - 1;
 /// Profile ids are a `u8`: every table fits.
 const MAX_PROFILES: usize = 256;
 
@@ -97,15 +109,22 @@ const MAX_PROFILES: usize = 256;
 fn cap_word(max_in_flight: Option<u32>, workers: u16) -> u64 {
     match max_in_flight {
         None => CAP_NONE << CAP_KIND_SHIFT,
-        Some(cap) if u64::from(cap) >= 4 * u64::from(workers) => {
-            // Exact shares: the floor, and the remainder spread over the
-            // first workers.
-            let floor = cap / u32::from(workers);
-            let rest = cap % u32::from(workers);
-            (CAP_SHARES << CAP_KIND_SHIFT) | (u64::from(rest) << 32) | u64::from(floor)
+        Some(cap) if u64::from(cap) >= SHARES_MIN * u64::from(workers) => {
+            // Half of an even split stays on each worker; the other half and
+            // the remainder are the overflow any worker may borrow.
+            let local = (cap / u32::from(workers) / 2).min(LOCAL_MAX);
+            (CAP_SHARES << CAP_KIND_SHIFT) | (u64::from(local) << LOCAL_SHIFT) | u64::from(cap)
         }
         Some(cap) => (CAP_SHARED << CAP_KIND_SHIFT) | u64::from(cap),
     }
+}
+
+/// The local share and the overflow of a [`CAP_SHARES`] word on `workers`.
+fn shares(word: u64, workers: u16) -> (u32, u32) {
+    let cap = word as u32;
+    let local = (word >> LOCAL_SHIFT) as u32 & LOCAL_MAX;
+    let overflow = cap.saturating_sub(local.saturating_mul(u32::from(workers)));
+    (local, overflow)
 }
 
 /// Where lane reserves are counted.
@@ -143,6 +162,14 @@ fn reserve_slots(total: u32, percents: &[u8]) -> (Vec<u32>, u32) {
 /// The default admission control: a real cap on requests in flight per worker
 /// and per profile.
 ///
+/// A profile cap of at least 64 per worker keeps half of an even split on
+/// each worker, counted with a plain load and store, and the rest on one
+/// counter the workers share: a worker whose own half is full borrows from
+/// it, one atomic read-modify-write to take and one to give back. A smaller
+/// cap uses the shared counter alone. The cap is exact either way, and a
+/// request is refused when the profile is full, not when one worker's
+/// arrivals bunch while the server has room.
+///
 /// Over the cap, the request gets the busy refusal with `Retry-After` = base
 /// plus a jitter in `[0, base)`, so refused clients do not all return in the
 /// same second.
@@ -166,7 +193,8 @@ pub struct InFlightCap {
     shards: Box<[WorkerShard]>,
     /// Per profile id, packed by [`cap_word`]; replaced by a reload.
     caps: Box<[AtomicU64]>,
-    /// Per profile id, the counter of a [`CAP_SHARED`] cap.
+    /// Per profile id, the counter of a [`CAP_SHARED`] cap, or what workers
+    /// borrowed from a [`CAP_SHARES`] cap's overflow.
     shared: Box<[AtomicU32]>,
     workers: u16,
     /// As asked; `prepare` turns it into the rows below.
@@ -387,16 +415,18 @@ impl InFlightCap {
         let word = self.caps.get(p).map_or(0, |c| c.load(Ordering::Relaxed));
         match word >> CAP_KIND_SHIFT {
             CAP_SHARES => {
-                let floor = word as u32;
-                let rest = (word >> 32) as u16;
-                let share = floor + u32::from(worker < rest);
+                let (local, overflow) = shares(word, self.workers);
                 let count = &shard.profiles[p];
                 let c = count.load(Ordering::Relaxed);
-                if c >= share {
+                if c < local {
+                    count.store(c + 1, Ordering::Relaxed);
+                    token |= COUNTED_SHARE;
+                } else if take_shared(&self.shared[p], overflow) {
+                    // This worker's half is full: borrowed from the rest.
+                    token |= COUNTED_SHARED;
+                } else {
                     return Err(self.shed(shard));
                 }
-                count.store(c + 1, Ordering::Relaxed);
-                token |= COUNTED_SHARE;
             }
             CAP_SHARED => {
                 if !take_shared(&self.shared[p], word as u32) {
@@ -691,6 +721,61 @@ mod tests {
     }
 
     #[test]
+    fn test_in_flight_cap_a_busy_worker_borrows_what_others_leave() {
+        // 512 over 8 workers: 32 local on each, 256 to borrow.
+        let mut cap = InFlightCap::new();
+        cap.prepare(8, &table(&[Some(512)]));
+        let mut held = Vec::new();
+        while let Ok(a) = cap.admit_at(2, &env(0)) {
+            held.push(a);
+        }
+        // One worker alone takes its own 32 and all 256 of the overflow.
+        assert_eq!(held.len(), 288);
+        let local = held.iter().filter(|a| a.token & COUNTED_SHARE != 0).count();
+        assert_eq!(local, 32);
+        // The others still have their local 32 each, and no more.
+        for k in (0..8u16).filter(|k| *k != 2) {
+            for _ in 0..32 {
+                held.push(cap.admit_at(k, &env(0)).unwrap());
+            }
+            assert!(cap.admit_at(k, &env(0)).is_err());
+        }
+        assert_eq!(held.len(), 512);
+        // A borrowed slot given back is free to any worker.
+        let borrowed = held
+            .iter()
+            .position(|a| a.token & COUNTED_SHARED != 0)
+            .unwrap();
+        cap.release_at(2, &env(0), held.swap_remove(borrowed));
+        assert!(cap.admit_at(6, &env(0)).is_ok());
+        assert!(cap.admit_at(6, &env(0)).is_err());
+    }
+
+    #[test]
+    fn test_in_flight_cap_shares_are_exact_for_any_split() {
+        for workers in 1..=9u16 {
+            let least = 64 * u32::from(workers);
+            for c in (least - 3)..(least + 40) {
+                let mut cap = InFlightCap::new().per_worker(u32::MAX);
+                cap.prepare(workers, &table(&[Some(c)]));
+                let mut total = 0;
+                // Round robin, so local shares and the overflow mix.
+                let mut open = workers;
+                while open > 0 {
+                    open = 0;
+                    for k in 0..workers {
+                        if cap.admit_at(k, &env(0)).is_ok() {
+                            total += 1;
+                            open += 1;
+                        }
+                    }
+                }
+                assert_eq!(total, c, "{workers} workers, cap {c}");
+            }
+        }
+    }
+
+    #[test]
     fn test_in_flight_cap_unprepared_fails_closed() {
         let cap = InFlightCap::new();
         assert!(cap.admit_at(0, &env(0)).is_err());
@@ -728,7 +813,7 @@ mod tests {
         let fresh = cap.admit_at(5, &env(0)).unwrap();
         // Raised past the shares threshold: requests admitted on the shared
         // counter give back to it, new ones count on their worker.
-        cap.reload(&table(&[Some(64)]));
+        cap.reload(&table(&[Some(512)]));
         let share = cap.admit_at(5, &env(0)).unwrap();
         assert_eq!(share.token & COUNTED_SHARE, COUNTED_SHARE);
         for (k, a) in held {
@@ -742,10 +827,10 @@ mod tests {
                 total += 1;
             }
         }
-        assert_eq!(total, 64);
-        // Worker 5 held its share of 8 and gave one back.
+        assert_eq!(total, 512);
+        // Worker 5 held its local share of 32 and gave one back.
         cap.release_at(5, &env(0), share);
-        assert_eq!(cap.shards[5].profiles[0].load(Ordering::Relaxed), 7);
+        assert_eq!(cap.shards[5].profiles[0].load(Ordering::Relaxed), 31);
     }
 
     #[test]
@@ -767,13 +852,15 @@ mod tests {
     #[test]
     fn test_cap_word_packs_shares_and_caps() {
         assert_eq!(cap_word(None, 4) >> CAP_KIND_SHIFT, CAP_NONE);
-        let w = cap_word(Some(18), 4);
-        assert_eq!(
-            (w >> CAP_KIND_SHIFT, w as u32, (w >> 32) as u16),
-            (CAP_SHARES, 4, 2)
-        );
+        let w = cap_word(Some(258), 4);
+        assert_eq!((w >> CAP_KIND_SHIFT, w as u32), (CAP_SHARES, 258));
+        // 32 local on each of 4 workers, and 130 to borrow.
+        assert_eq!(shares(w, 4), (32, 130));
+        let w = cap_word(Some(255), 4);
+        assert_eq!((w >> CAP_KIND_SHIFT, w as u32), (CAP_SHARED, 255));
         let w = cap_word(Some(u32::MAX), 1);
         assert_eq!((w >> CAP_KIND_SHIFT, w as u32), (CAP_SHARES, u32::MAX));
+        assert_eq!(shares(w, 1), (LOCAL_MAX, u32::MAX - LOCAL_MAX));
         let w = cap_word(Some(3), 8);
         assert_eq!((w >> CAP_KIND_SHIFT, w as u32), (CAP_SHARED, 3));
     }

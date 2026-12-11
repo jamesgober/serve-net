@@ -14,21 +14,30 @@
 //! where the generator fell behind is seen.
 //!
 //! `reactor-overload` runs serve-net's reactor with a service that answers
-//! every request after `SERVICE` on a timer thread (a deferred reply, as a
-//! service waiting on storage would) under a profile cap of `CAP` requests
-//! in flight, so the reactor can take `CAP / SERVICE` requests a second. It
+//! every request after a service time (2 ms) on a timer thread (a deferred
+//! reply, as a service waiting on storage would) under a profile cap of 64
+//! requests in flight, so the reactor can take `cap / service` requests a
+//! second (`OPEN_CAP` and `OPEN_SERVICE_MS` change both). It
 //! offers half of that (unloaded), then ten times that (overload), with every
 //! refused client asking again at once, ignoring `Retry-After`.
+//!
+//! `reactor-admission` runs the same server under the cap's own rate: half,
+//! 0.7, and 0.9 of it, where a cap that admits whenever the server as a whole
+//! has room refuses nothing. With `one` the server admits through a single
+//! counter all workers share instead of `InFlightCap`, the reference for how
+//! often the cap is truly full at that rate.
 //!
 //! ```text
 //! cargo run --release -- open 127.0.0.1:9000 20000 512 10 [load threads]   rate/s, connections, seconds
 //! taskset -c 8-31 cargo run --release -- reactor-overload 0-7 [load threads]
+//! taskset -c 8-31 cargo run --release -- reactor-admission 0-7 [load threads] [one]
 //! ```
 
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,8 +49,22 @@ use crate::{cpu_count, cpu_ticks, response_len, spread};
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: open\r\n\r\n";
 
 /// The reactor-overload service time and the profile's in-flight cap.
-const SERVICE: Duration = Duration::from_millis(2);
-const CAP: u32 = 64;
+/// The service time and the cap; `OPEN_SERVICE_MS` and `OPEN_CAP` change
+/// them (the server, a child process, reads the same environment).
+fn service() -> Duration {
+    Duration::from_millis(env_or("OPEN_SERVICE_MS", 2))
+}
+
+fn cap() -> u32 {
+    u32::try_from(env_or("OPEN_CAP", 64)).unwrap_or(u32::MAX)
+}
+
+fn env_or(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
 const CONNECTIONS: usize = 1_024;
 const ROUNDS: usize = 3;
 const WARM: Duration = Duration::from_secs(2);
@@ -421,18 +444,19 @@ fn drive(
     report
 }
 
-/// Answers after `SERVICE`, on one timer thread, through each request's
+/// Answers after `service`, on one timer thread, through each request's
 /// reply token.
 struct Timer {
     queue: Mutex<VecDeque<(Instant, serve_net::ReplyToken)>>,
     ready: Condvar,
+    service: Duration,
 }
 
 impl Timer {
     fn add(&self, token: serve_net::ReplyToken) {
         let mut q = self.queue.lock().unwrap();
         // Read under the lock, so the queue stays in due order.
-        q.push_back((Instant::now() + SERVICE, token));
+        q.push_back((Instant::now() + self.service, token));
         if q.len() == 1 {
             self.ready.notify_one();
         }
@@ -482,34 +506,81 @@ impl serve_net::HttpService for Deferred {
     }
 }
 
-/// `open-server ADDR WORKERS`: the reactor, `CAP` requests in flight, each
-/// answered after `SERVICE`.
-pub fn server(addr: SocketAddr, workers: u16) {
+/// One counter every worker shares, at most the cap: admits whenever the
+/// server as a whole has room. The reference `InFlightCap` is measured against.
+struct OneCounter(AtomicU32, u32);
+
+impl serve_net::Admit for OneCounter {
+    fn admit(
+        &self,
+        _worker: serve_net::WorkerId,
+        _env: &serve_net::Envelope,
+    ) -> Result<serve_net::Admitted, serve_net::Shed> {
+        let mut c = self.0.load(Ordering::Relaxed);
+        loop {
+            if c >= self.1 {
+                return Err(serve_net::Shed {
+                    retry_after: Some(Duration::from_secs(1)),
+                    close: false,
+                });
+            }
+            match self
+                .0
+                .compare_exchange_weak(c, c + 1, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(serve_net::Admitted { token: 0 }),
+                Err(actual) => c = actual,
+            }
+        }
+    }
+
+    fn release(
+        &self,
+        _worker: serve_net::WorkerId,
+        _env: &serve_net::Envelope,
+        _admitted: serve_net::Admitted,
+    ) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// `open-server ADDR WORKERS [one]`: the reactor, the cap's requests in
+/// flight, each answered after the service time; `one` admits through
+/// [`OneCounter`].
+pub fn server(addr: SocketAddr, workers: u16, one: bool) {
     use serve_net::{Budget, KeepAlive, ListenerSpec, Profile, ProfileId, Server, Workers};
     let timer = Arc::new(Timer {
         queue: Mutex::new(VecDeque::new()),
         ready: Condvar::new(),
+        service: service(),
     });
     let t = Arc::clone(&timer);
     std::thread::spawn(move || t.run());
-    let running = Server::builder()
+    let builder = Server::builder()
         .listener(ListenerSpec::tcp("open", addr.to_string()))
         .workers(Workers::reactor(workers))
         .keep_alive(KeepAlive::new().max_requests(u32::MAX))
         .limits(serve_net::Limits::new().max_connections(4_000))
-        .profile(Profile::new(ProfileId(0)).budget(Budget::new().max_in_flight(CAP)))
         .transport_limits(
             serve_net::net_io::Limits::builder()
                 .max_per_source(4_000, serve_net::net_io::PrefixPolicy::DEFAULT)
                 .build()
                 .expect("transport limits"),
-        )
-        .serve(Deferred(timer))
-        .expect("open server");
+        );
+    let running = if one {
+        builder
+            .admit(OneCounter(AtomicU32::new(0), cap()))
+            .serve(Deferred(timer))
+    } else {
+        builder
+            .profile(Profile::new(ProfileId(0)).budget(Budget::new().max_in_flight(cap())))
+            .serve(Deferred(timer))
+    }
+    .expect("open server");
     running.wait();
 }
 
-fn start(cpus: Option<&str>) -> (Child, SocketAddr) {
+fn start(cpus: Option<&str>, one: bool) -> (Child, SocketAddr) {
     let exe = std::env::current_exe().expect("own path");
     let addr: SocketAddr = format!("127.0.0.1:{PORT}").parse().unwrap();
     let workers = cpus.map_or(0, cpu_count).to_string();
@@ -521,11 +592,11 @@ fn start(cpus: Option<&str>) -> (Child, SocketAddr) {
         }
         None => Command::new(&exe),
     };
-    let child = cmd
-        .args(["open-server", &addr.to_string(), &workers])
-        .stdout(Stdio::null())
-        .spawn()
-        .expect("start the server");
+    cmd.args(["open-server", &addr.to_string(), &workers]);
+    if one {
+        cmd.arg("one");
+    }
+    let child = cmd.stdout(Stdio::null()).spawn().expect("start the server");
     let began = Instant::now();
     while std::net::TcpStream::connect(addr).is_err() {
         assert!(
@@ -585,13 +656,14 @@ fn row(name: &str, rate: f64, r: &Report, cpu: f64) {
 
 /// `reactor-overload [server cpus] [load threads]`.
 pub fn run(cpus: Option<&str>, threads: usize) {
-    let capacity = f64::from(CAP) / SERVICE.as_secs_f64();
-    let (mut child, addr) = start(cpus);
+    let (cap, service) = (cap(), service());
+    let capacity = f64::from(cap) / service.as_secs_f64();
+    let (mut child, addr) = start(cpus, false);
     println!(
-        "server CPUs: {}; load threads: {threads}; {CONNECTIONS} connections; cap {CAP} in flight, \
+        "server CPUs: {}; load threads: {threads}; {CONNECTIONS} connections; cap {cap} in flight, \
          service {} ms, so {capacity:.0} requests/s; {ROUNDS} rounds of {} s after {} s warm-up\n",
         cpus.unwrap_or("unpinned"),
-        SERVICE.as_millis(),
+        service.as_millis(),
         RUN.as_secs(),
         WARM.as_secs()
     );
@@ -638,6 +710,54 @@ pub fn run(cpus: Option<&str>, threads: usize) {
         "server CPU per answer of either kind at 10x, us: {}",
         spread_f(&mut per_answer, 2)
     );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// `reactor-admission [server cpus] [load threads] [one]`: refusals under
+/// the cap's own rate.
+pub fn admission(cpus: Option<&str>, threads: usize, one: bool) {
+    const LOADS: [f64; 3] = [0.5, 0.7, 0.9];
+    let (cap, service) = (cap(), service());
+    let capacity = f64::from(cap) / service.as_secs_f64();
+    let (mut child, addr) = start(cpus, one);
+    println!(
+        "server CPUs: {}; load threads: {threads}; {CONNECTIONS} connections; cap {cap} in flight \
+         ({}), service {} ms, so {capacity:.0} requests/s; {ROUNDS} rounds of {} s after {} s warm-up\n",
+        cpus.unwrap_or("unpinned"),
+        if one {
+            "one shared counter"
+        } else {
+            "InFlightCap"
+        },
+        service.as_millis(),
+        RUN.as_secs(),
+        WARM.as_secs()
+    );
+    println!(
+        "| Phase | Offered/s | 200/s | 503/s | 200 p50 / p99 / p99.9 us | 503 p99 us | Other, lost | Lag p99 / max us | Server CPUs |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|");
+    let mut refused: Vec<Vec<f64>> = vec![Vec::new(); LOADS.len()];
+    let mut per_answer: Vec<Vec<f64>> = vec![Vec::new(); LOADS.len()];
+    for _ in 0..ROUNDS {
+        for (i, load) in LOADS.iter().enumerate() {
+            let rate = capacity * load;
+            let (r, cpu, _) = phase(child.id(), addr, rate, threads);
+            row(&format!("{load}x"), rate, &r, cpu);
+            let answered = (r.ok.count() + r.busy.count()).max(1) as f64;
+            refused[i].push(r.busy.count() as f64 / answered * 100.0);
+            per_answer[i].push(cpu / answered * 1e6);
+        }
+    }
+    println!();
+    for (i, load) in LOADS.iter().enumerate() {
+        println!(
+            "{load}x: refused, % of requests: {}; server CPU per answer, us: {}",
+            spread_f(&mut refused[i], 3),
+            spread_f(&mut per_answer[i], 2)
+        );
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
