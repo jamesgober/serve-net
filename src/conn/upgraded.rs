@@ -385,8 +385,11 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     }
 
     /// A wake for the upgraded connection: queued sends, or a drain began.
+    /// net-io holds one pending wake per connection, so a push posted while
+    /// the connection writes can replace the drain's wake: any wake looks
+    /// at the drain too.
     pub(super) fn upgraded_wake<I: Io>(&mut self, io: &mut I, token: u32) -> Step {
-        if token == crate::reply::WAKE_DRAIN {
+        if token == crate::reply::WAKE_DRAIN || self.draining_now(io) {
             if let Some(mut link) = self.ws.take() {
                 if link.conn.state() == ws_net::State::Open {
                     self.ws_close(

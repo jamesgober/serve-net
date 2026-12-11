@@ -899,8 +899,8 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         let taken = {
             let mut state = slot.lock();
             match core::mem::replace(&mut *state, SlotState::Idle) {
-                SlotState::Completed(g, parts, close) if g == generation => {
-                    Some(Some((parts, close)))
+                SlotState::Completed(g, parts, ending) if g == generation => {
+                    Some(Some((parts, ending)))
                 }
                 SlotState::Dropped(g) if g == generation => Some(None),
                 other => {
@@ -914,13 +914,36 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         }
         match taken {
             None => Step::Park { until },
-            Some(Some((parts, close))) => {
+            Some(Some((parts, ending))) => {
                 let mut old = core::mem::replace(&mut ex!(self).reply.parts, parts);
                 self.shared.family.clear_parts(&mut old, self.wipe);
                 drop(old);
-                self.state = State::Writing;
-                let outcome = if close { Outcome::Close } else { Outcome::Done };
-                let step = self.respond(io, outcome);
+                let outcome = ending.outcome();
+                if outcome == Outcome::More
+                    && !self.shared.family.reply_stream(&ex!(self).reply.parts)
+                {
+                    self.shared.observer.service_error(
+                        &ex!(self).env,
+                        "More returned with nothing left to wait for",
+                    );
+                    self.end = Some(EndReason::ServiceClosed);
+                    return self.refuse(
+                        io,
+                        RefusalKind::Internal,
+                        500,
+                        None,
+                        RequestEnd::Refused(RefusalKind::Internal),
+                    );
+                }
+                // A later part of a streamed reply goes out as one `call`
+                // made would; a first reply (or first part) with its head.
+                let step = if self.reply_stream {
+                    self.state = State::Streaming;
+                    self.send_part(io, outcome)
+                } else {
+                    self.state = State::Writing;
+                    self.respond(io, outcome)
+                };
                 if step == Step::Read && self.state == State::AwaitHead {
                     return self.process(io, &[]).1;
                 }
@@ -1561,8 +1584,11 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             wipe,
             streaming,
         );
-        // Streaming stays on the worker: its calls share the connection's state.
-        let job = if self.chunk.is_some() || self.reply_stream {
+        // A streamed body stays on the worker: its pieces share the
+        // connection's state. A streamed reply's parts go through the
+        // dispatcher as any call does, so `Offload` makes each on the pool
+        // (D-162).
+        let job = if self.chunk.is_some() {
             ex!(self).reply.job.take()
         } else {
             None
@@ -1663,11 +1689,13 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         }
         let mid_body = self.chunk == Some(false);
         if ex!(self).reply.deferred {
-            if self.reply_stream {
-                // A reply already on the wire cannot wait for a token.
-                self.shared
-                    .observer
-                    .service_error(&ex!(self).env, "a streamed reply was deferred");
+            if self.reply_stream && self.chunk.is_some() {
+                // While a streamed body is read its pieces drive the calls:
+                // a part cannot wait for a token then.
+                self.shared.observer.service_error(
+                    &ex!(self).env,
+                    "a streamed reply was deferred while its body was read",
+                );
                 self.cancel_deferred();
                 self.end = Some(EndReason::ServiceClosed);
                 return self.refuse(

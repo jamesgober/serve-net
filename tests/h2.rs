@@ -15,9 +15,10 @@ use h2_net::ErrorCode;
 use h2_net::frame::{self, Decoded, Frame, StreamId};
 use h2_net::hpack::{Decoder, Encoder, HeaderField, HeaderList};
 use serve_net::{
-    ConnectionId, EndReason, EngineChoice, Envelope, HeadAction, HttpHead, HttpReply, HttpRequest,
-    HttpService, Ingress, ListenerSpec, Observer, Offload, OffloadJob, OffloadPool, Outcome,
-    Profile, ProfileId, ReplyToken, Scheme, Server, WorkClass, Workers,
+    CompleteError, ConnectionId, EndReason, EngineChoice, Envelope, HeadAction, HttpHead,
+    HttpReply, HttpRequest, HttpService, Ingress, Limits, ListenerSpec, Observer, Offload,
+    OffloadJob, OffloadPool, Outcome, Profile, ProfileId, ReplyToken, Scheme, Server, WorkClass,
+    Workers,
 };
 use tls_net::{Alpn, ClientSession, Event, KeySource, TlsClient, TlsServer, TrustAnchors};
 
@@ -76,6 +77,7 @@ impl HttpService for Site {
                 self.tokens.lock().unwrap().push(token);
                 Outcome::Deferred
             }
+            "/parts" | "/parts-drop" | "/parts-never" => parts(&self.tokens, req.path(), reply),
             path => {
                 let https = req.client().scheme() == Scheme::Https;
                 reply.text(
@@ -92,7 +94,66 @@ impl HttpService for Site {
     }
 }
 
+/// Each part of `parts`'s reply is `PART` bytes of its own digit.
+const PART: usize = 1000;
+const PARTS: u64 = 4;
+
+/// A streamed reply whose first part comes from `call` and the rest through
+/// tokens completed on other threads. `/parts-drop` drops the third part's
+/// token; `/parts-never` keeps it.
+fn parts(kept: &Mutex<Vec<ReplyToken>>, path: &str, reply: &mut HttpReply) -> Outcome {
+    let total = PARTS * PART as u64;
+    let part = reply.stream_sized(total).sent() / PART as u64;
+    if part == 0 {
+        reply.stream_sized(total).send(&[b'0'; PART]);
+        return Outcome::More;
+    }
+    let mut token = reply.defer();
+    if part == 2 && path == "/parts-never" {
+        kept.lock().unwrap().push(token);
+        return Outcome::Deferred;
+    }
+    let drop_it = part == 2 && path == "/parts-drop";
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        if drop_it {
+            drop(token);
+            return;
+        }
+        token
+            .reply()
+            .stream_sized(total)
+            .send(&[b'0' + part as u8; PART]);
+        // A full completion queue hands the token back: try again, as a
+        // service would (the blocking driver's queue holds one post).
+        loop {
+            let done = if part + 1 == PARTS {
+                token.complete()
+            } else {
+                token.complete_part()
+            };
+            match done {
+                Ok(()) => return,
+                Err(CompleteError::Busy(back)) => token = back,
+                Err(e) => panic!("the stream stopped waiting: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    Outcome::Deferred
+}
+
+fn digits(parts: u64) -> Vec<u8> {
+    (0..parts)
+        .flat_map(|p| std::iter::repeat_n(b'0' + p as u8, PART))
+        .collect()
+}
+
 fn serve(site: Site, ends: Ends) -> serve_net::Running {
+    serve_limited(site, ends, Limits::new())
+}
+
+fn serve_limited(site: Site, ends: Ends, limits: Limits) -> serve_net::Running {
     let acceptor = TlsServer::builder()
         .certificate(SITE_PEM, KeySource::Pem(SITE_KEY))
         .unwrap()
@@ -103,6 +164,7 @@ fn serve(site: Site, ends: Ends) -> serve_net::Running {
         .listener(ListenerSpec::tcp("secure", "127.0.0.1:0").ingress(Ingress::DirectTls))
         .profile(Profile::new(ProfileId(0)).engine(EngineChoice::Http1OrH2ByAlpn))
         .tls(acceptor)
+        .limits(limits)
         .observer(ends)
         .serve(site)
         .unwrap()
@@ -512,6 +574,83 @@ fn test_h2_deferred_streams_are_woken_by_their_own_completion() {
     let _ = server.drain(Duration::from_secs(2));
 }
 
+/// A streamed reply's later parts come through tokens completed on other
+/// threads, beside other streams; a part's dropped token resets its stream
+/// alone, and the connection goes on.
+#[test]
+fn test_h2_stream_reply_parts_completed_through_a_token() {
+    let server = serve(Site::default(), Ends::default());
+    let mut c = H2::connect(server.local_addr().unwrap());
+    c.request(1, "GET", "/parts", &[], true);
+    c.request(3, "GET", "/parts-drop", &[], true);
+    c.request(5, "GET", "/now", &[], true);
+    assert!(c.until(|c| c.finished(1) && c.finished(3) && c.finished(5)));
+    let a = &c.answers[&1];
+    assert_eq!(a.status, Some(200));
+    assert_eq!(a.field("content-length"), Some("4000"));
+    assert!(a.ended && a.reset.is_none());
+    assert!(a.body == digits(PARTS), "the parts arrived wrong");
+    let b = &c.answers[&3];
+    assert_eq!(b.status, Some(200));
+    assert_eq!(b.reset, Some(ErrorCode::INTERNAL_ERROR));
+    assert!(b.body == digits(2), "{} bytes", b.body.len());
+    assert_eq!(c.answers[&5].status, Some(200));
+    c.request(7, "GET", "/after", &[], true);
+    assert!(c.until(|c| c.finished(7)), "the connection did not go on");
+    assert_eq!(c.answers[&7].status, Some(200));
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+/// Many streams' parts complete on other threads at once, while the
+/// connection writes other parts: net-io keeps one pending wake per
+/// connection, so a wake can stand for several completions. Every stream
+/// still gets every part.
+#[test]
+fn test_h2_stream_reply_parts_completed_at_once_all_arrive() {
+    let server = serve(Site::default(), Ends::default());
+    for _ in 0..3 {
+        let mut c = H2::connect(server.local_addr().unwrap());
+        let ids: Vec<u32> = (0..12).map(|i| 1 + 2 * i).collect();
+        for &id in &ids {
+            c.request(id, "GET", "/parts", &[], true);
+        }
+        assert!(
+            c.until(|c| ids.iter().all(|&id| c.finished(id))),
+            "a stream waited for a part that had arrived"
+        );
+        for id in &ids {
+            let a = &c.answers[id];
+            assert!(a.ended && a.reset.is_none(), "stream {id} was cut");
+            assert!(a.body == digits(PARTS), "stream {id}'s parts arrived wrong");
+        }
+    }
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+/// A part that misses `reply_timeout` after the head left resets its stream
+/// with `CANCEL`; the connection goes on.
+#[test]
+fn test_h2_stream_reply_part_out_of_time_resets_the_stream() {
+    let site = Site::default();
+    let server = serve_limited(
+        site.clone(),
+        Ends::default(),
+        Limits::new().reply_timeout(Duration::from_millis(500)),
+    );
+    let mut c = H2::connect(server.local_addr().unwrap());
+    c.request(1, "GET", "/parts-never", &[], true);
+    assert!(c.until(|c| c.finished(1)), "never timed out");
+    let a = &c.answers[&1];
+    assert_eq!(a.status, Some(200));
+    assert_eq!(a.reset, Some(ErrorCode::CANCEL));
+    assert!(a.body == digits(2), "{} bytes", a.body.len());
+    c.request(3, "GET", "/after", &[], true);
+    assert!(c.until(|c| c.finished(3)), "the connection did not go on");
+    assert_eq!(c.answers[&3].status, Some(200));
+    drop(site.tokens.lock().unwrap().drain(..));
+    let _ = server.drain(Duration::from_secs(2));
+}
+
 #[test]
 fn test_h2_rapid_reset_ends_the_connection_as_abuse() {
     let ends = Ends::default();
@@ -734,6 +873,28 @@ impl<const IO: bool> HttpService for Slow<IO> {
 
     fn call(&self, req: &HttpRequest<'_>, _env: &Envelope, reply: &mut HttpReply) -> Outcome {
         let thread = std::thread::current().name().unwrap_or("").to_owned();
+        if req.path().starts_with("/stream") {
+            // Three parts, each the name of the thread that made it;
+            // `/stream-wait` holds the second until released.
+            let total = 3 * 16;
+            let part = reply.stream_sized(total).sent() / 16;
+            if part == 1 && req.path() == "/stream-wait" {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10));
+            }
+            reply
+                .stream_sized(total)
+                .send(format!("{thread:<16}").as_bytes());
+            return if part == 2 {
+                Outcome::Done
+            } else {
+                Outcome::More
+            };
+        }
         if req.path() == "/wait" {
             self.entered.fetch_add(1, Ordering::SeqCst);
             let _ = self
@@ -833,4 +994,54 @@ fn test_h2_io_service_runs_on_the_offload_pool() {
 #[test]
 fn test_h2_cpu_service_runs_on_the_offload_pool() {
     offloaded_over_h2::<false>();
+}
+
+/// An `Io` service that streams its reply over HTTP/2 makes every part on
+/// the pool; a part held there delays neither another stream of its
+/// connection nor another connection on the same worker.
+#[test]
+fn test_h2_offloaded_stream_parts_are_made_on_the_pool() {
+    let (release, released) = std::sync::mpsc::channel();
+    let service = Slow::<true> {
+        release: Arc::new(Mutex::new(released)),
+        entered: Arc::new(AtomicU32::new(0)),
+    };
+    let server = serve_slow(service.clone());
+    let addr = server.local_addr().unwrap();
+    let want = format!("{:<16}", "offload-pool").repeat(3);
+    let mut c = H2::connect(addr);
+    c.request(1, "GET", "/stream", &[], true);
+    assert!(c.until(|c| c.finished(1)));
+    assert_eq!(c.answers[&1].status, Some(200));
+    assert!(c.answers[&1].reset.is_none());
+    assert_eq!(String::from_utf8_lossy(&c.answers[&1].body), want);
+    c.request(3, "GET", "/stream-wait", &[], true);
+    for _ in 0..500 {
+        if service.entered.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(service.entered.load(Ordering::SeqCst), 1, "never called");
+    c.request(5, "GET", "/now", &[], true);
+    assert!(
+        c.until(|c| c.finished(5)),
+        "a held part delayed another stream"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&c.answers[&5].body),
+        "offload-pool 0"
+    );
+    assert!(!c.finished(3));
+    let mut d = H2::connect(addr);
+    d.request(1, "GET", "/now", &[], true);
+    assert!(
+        d.until(|d| d.finished(1)),
+        "a held part delayed another connection"
+    );
+    release.send(()).unwrap();
+    assert!(c.until(|c| c.finished(3)));
+    assert!(c.answers[&3].reset.is_none());
+    assert_eq!(String::from_utf8_lossy(&c.answers[&3].body), want);
+    let _ = server.drain(Duration::from_secs(2));
 }

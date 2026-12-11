@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::engine::{DetachedRequest, Family, Service};
 use crate::envelope::Envelope;
 use crate::hooks::Dispatch;
-use crate::reply::{CompleteError, Reply, ReplyToken};
+use crate::reply::{CompleteError, Ending, Reply, ReplyToken};
 use crate::service::{Outcome, WorkClass};
 
 /// How long a job waits before it tries a full completion queue again.
@@ -112,14 +112,16 @@ impl<F: Family> JobBody for Job<F> {
             token.release();
             return;
         }
-        let close = match outcome {
-            Some(Outcome::Done) => false,
-            Some(Outcome::Close) => true,
+        let ending = match outcome {
+            Some(Outcome::Done) => Ending::Done,
+            Some(Outcome::Close) => Ending::Close,
+            // A streamed reply's part: the next is another job (D-162).
+            Some(Outcome::More) => Ending::More,
             // `Deferred` with no `defer`: the dropped token answers 500.
             _ => return,
         };
         loop {
-            match token.finish(close) {
+            match token.finish(ending) {
                 Err(CompleteError::Busy(back)) => token = back,
                 _ => return,
             }
@@ -143,6 +145,11 @@ impl<F: Family> JobBody for Job<F> {
 /// and the pool bounds how many slow calls run at once. On a reactor the
 /// worker goes straight back to its other connections. A family without
 /// [`Family::detach`], and a test connection, run the service on the worker.
+///
+/// A streamed reply's parts go to the pool one at a time: a job that returns
+/// `Outcome::More` hands its part back, and the next part is another job once
+/// the client has taken it. The calls for a streamed request body's pieces
+/// stay on the worker.
 ///
 /// Cost: the hand-off and the completion are two thread wake-ups, about
 /// 16 us per request on Windows and about 80 us on Linux under WSL2, measured

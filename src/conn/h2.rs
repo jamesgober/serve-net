@@ -33,7 +33,7 @@ mod imp {
     use crate::error::EndReason;
     use crate::hooks::{Checkpoint, CheckpointAt, Hooks, Observer, Shed, Verdict};
     use crate::net::ControlState;
-    use crate::reply::{SlotState, WAKE_REPLY};
+    use crate::reply::SlotState;
     use crate::service::{BodyPolicy, Outcome, RequestEnd};
     use crate::stats::Count;
 
@@ -96,8 +96,9 @@ mod imp {
     enum Phase2 {
         /// Reading the body, until the request deadline.
         Reading,
-        /// Waiting for a deferred reply.
-        Parked { until: Instant },
+        /// Waiting for a deferred reply; `part`: a streamed reply's later
+        /// part, after the head left (D-162).
+        Parked { until: Instant, part: bool },
         /// The head left; `sent` bytes of the body (or of a streamed
         /// reply's current part) went out. A stream whose windows stay shut
         /// past `stall` is reset.
@@ -619,39 +620,7 @@ mod imp {
                         "reply deferred but call did not return Deferred",
                     );
                 }
-                let worker = st.ex.env.worker.get();
-                let cap = self.limits().max_deferred_per_worker;
-                if !self.shared.counters.park(worker, cap) {
-                    self.h2_cancel_deferred(link, id);
-                    if let Some(st) = link.streams.get_mut(&id) {
-                        st.ex.reply.link = None;
-                        let shed = Shed {
-                            retry_after: None,
-                            close: true,
-                        };
-                        self.shared.observer.request_shed(&st.ex.env, &shed);
-                    }
-                    self.h2_refuse(
-                        io,
-                        link,
-                        id,
-                        RefusalKind::Busy,
-                        503,
-                        Some(Duration::from_secs(1)),
-                        RequestEnd::Shed,
-                    );
-                    return;
-                }
-                let until = io.now() + self.limits().reply_timeout;
-                if let Some(st) = link.streams.get_mut(&id) {
-                    st.ex.parked = true;
-                    st.phase = Phase2::Parked { until };
-                }
-                self.count(io, Count::Deferred);
-                // A completion that arrived while `call` ran is picked up now.
-                if let Some(generation) = link.streams.get(&id).map(|s| s.ex.generation) {
-                    self.h2_take_completion(io, link, id, generation);
-                }
+                self.h2_park(io, link, id, false);
                 return;
             }
             if called.outcome == Outcome::More
@@ -687,10 +656,65 @@ mod imp {
             }
         }
 
+        /// Parks a stream whose call deferred its reply; `part`: a streamed
+        /// reply's later part, whose head already left. Past the worker's
+        /// cap the first call gets the busy refusal and a part resets the
+        /// stream. A completion that arrived while `call` ran is taken now.
+        fn h2_park<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>, id: u32, part: bool) {
+            let Some(st) = link.streams.get(&id) else {
+                return;
+            };
+            let worker = st.ex.env.worker.get();
+            let cap = self.limits().max_deferred_per_worker;
+            if !self.shared.counters.park(worker, cap) {
+                self.h2_cancel_deferred(link, id);
+                if let Some(st) = link.streams.get_mut(&id) {
+                    st.ex.reply.link = None;
+                    let shed = Shed {
+                        retry_after: None,
+                        close: true,
+                    };
+                    self.shared.observer.request_shed(&st.ex.env, &shed);
+                }
+                if part {
+                    let draining = self.draining_now(io);
+                    self.count(
+                        io,
+                        Count::Refused {
+                            kind: RefusalKind::Busy,
+                            draining,
+                        },
+                    );
+                    self.h2_abort_stream(link, id, ErrorCode::CANCEL, RequestEnd::Shed);
+                } else {
+                    self.h2_refuse(
+                        io,
+                        link,
+                        id,
+                        RefusalKind::Busy,
+                        503,
+                        Some(Duration::from_secs(1)),
+                        RequestEnd::Shed,
+                    );
+                }
+                return;
+            }
+            let until = io.now() + self.limits().reply_timeout;
+            if let Some(st) = link.streams.get_mut(&id) {
+                st.ex.parked = true;
+                st.phase = Phase2::Parked { until, part };
+            }
+            self.count(io, Count::Deferred);
+            if let Some(generation) = link.streams.get(&id).map(|s| s.ex.generation) {
+                self.h2_take_completion(io, link, id, generation);
+            }
+        }
+
         /// Runs the service for a stream: its first call, or (`streaming`)
         /// the call for a streamed reply's next part, or (`chunk`) the call
-        /// for a streamed body's piece. Calls after the first stay on the
-        /// worker. `None` when the family has no HTTP/2 view of the head.
+        /// for a streamed body's piece. A streamed body's pieces stay on the
+        /// worker; every other call goes through the dispatcher (D-162).
+        /// `None` when the family has no HTTP/2 view of the head.
         fn h2_call<I: Io>(
             &mut self,
             io: &mut I,
@@ -711,8 +735,9 @@ mod imp {
                 wipe,
                 streaming,
             );
-            // Streaming stays on the worker: its calls share the stream's state.
-            let job = if streaming || chunk.is_some() {
+            // A streamed body stays on the worker: its pieces share the
+            // stream's state.
+            let job = if chunk.is_some() {
                 st.ex.reply.job.take()
             } else {
                 None
@@ -795,10 +820,12 @@ mod imp {
         /// A body went over its limit: the 413 while no reply has started,
         /// a reset once one has.
         fn h2_too_large<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>, id: u32) {
-            let head_out = link
-                .streams
-                .get(&id)
-                .is_some_and(|s| matches!(s.phase, Phase2::Sending { .. } | Phase2::Next));
+            let head_out = link.streams.get(&id).is_some_and(|s| {
+                matches!(
+                    s.phase,
+                    Phase2::Sending { .. } | Phase2::Next | Phase2::Parked { part: true, .. }
+                )
+            });
             self.h2_cancel_deferred(link, id);
             if head_out {
                 let draining = self.draining_now(io);
@@ -872,8 +899,14 @@ mod imp {
                     RequestEnd::Refused(RefusalKind::Internal),
                 )),
                 Some(c) if c.panicked => Some(("the service panicked", RequestEnd::ServicePanic)),
-                Some(c) if st.ex.reply.deferred || c.outcome == Outcome::Deferred => Some((
-                    "a streamed reply was deferred",
+                // While a streamed body is read its pieces drive the calls:
+                // a part cannot wait for a token then.
+                Some(_) if st.ex.reply.deferred && chunk.is_some() => Some((
+                    "a streamed reply was deferred while its body was read",
+                    RequestEnd::Refused(RefusalKind::Internal),
+                )),
+                Some(c) if !st.ex.reply.deferred && c.outcome == Outcome::Deferred => Some((
+                    "Deferred returned without reply.defer()",
                     RequestEnd::Refused(RefusalKind::Internal),
                 )),
                 Some(_) => None,
@@ -883,6 +916,11 @@ mod imp {
                 self.shared.observer.service_error(&st.ex.env, why);
                 self.h2_cancel_deferred(link, id);
                 self.h2_abort_stream(link, id, ErrorCode::INTERNAL_ERROR, end);
+                return;
+            }
+            if st.ex.reply.deferred {
+                // The part comes through the token (D-162).
+                self.h2_park(io, link, id, true);
                 return;
             }
             let outcome = called.map_or(Outcome::Close, |c| c.outcome);
@@ -1423,7 +1461,7 @@ mod imp {
                         owed |= piece_ready(st);
                         Some(st.ex.env.deadline)
                     }
-                    Phase2::Parked { until } => {
+                    Phase2::Parked { until, .. } => {
                         parked = true;
                         Some(until)
                     }
@@ -1471,20 +1509,19 @@ mod imp {
             }
         }
 
-        /// A deferred reply arrived for this connection.
-        pub(crate) fn h2_wake<I: Io>(&mut self, io: &mut I, token: u32, value: u64) -> Step {
+        /// A wake for this connection: a deferred reply arrived, or a
+        /// tunnel has sends queued.
+        ///
+        /// net-io holds one pending wake per connection: a post that arrives
+        /// while the connection writes replaces the one before it, whatever
+        /// its token. The wake that is delivered comes after every post it
+        /// replaced, so every wake takes each parked stream's reply that is
+        /// there and resumes every tunnel, not only what its token and value
+        /// name.
+        pub(crate) fn h2_wake<I: Io>(&mut self, io: &mut I, _token: u32, _value: u64) -> Step {
             self.with_link(|this, link| {
-                if token == WAKE_REPLY {
-                    let id = link
-                        .streams
-                        .iter()
-                        .find(|(_, s)| {
-                            matches!(s.phase, Phase2::Parked { .. }) && s.ex.generation == value
-                        })
-                        .map(|(id, _)| *id);
-                    if let Some(id) = id {
-                        this.h2_take_completion(io, link, id, value);
-                    }
+                while let Some((id, generation)) = Self::h2_arrived(link) {
+                    this.h2_take_completion(io, link, id, generation);
                 }
                 this.h2_control(link);
                 this.h2_resume_sending(io, link);
@@ -1509,6 +1546,23 @@ mod imp {
             .unwrap_or(Step::Close)
         }
 
+        /// A parked stream whose deferred reply (or dropped token) is in its
+        /// slot, with the generation it waits for.
+        fn h2_arrived(link: &H2Link<F>) -> Option<(u32, u64)> {
+            link.streams.iter().find_map(|(id, s)| {
+                if !matches!(s.phase, Phase2::Parked { .. }) {
+                    return None;
+                }
+                let slot = s.ex.defer.as_ref()?;
+                let g = s.ex.generation;
+                let ready = matches!(
+                    &*slot.lock(),
+                    SlotState::Completed(at, ..) | SlotState::Dropped(at) if *at == g
+                );
+                ready.then_some((*id, g))
+            })
+        }
+
         /// Takes a deferred reply from the stream's slot, if it is there.
         fn h2_take_completion<I: Io>(
             &mut self,
@@ -1523,11 +1577,12 @@ mod imp {
             let Some(slot) = st.ex.defer.clone() else {
                 return;
             };
+            let part = matches!(st.phase, Phase2::Parked { part: true, .. });
             let taken = {
                 let mut state = slot.lock();
                 match core::mem::replace(&mut *state, SlotState::Idle) {
-                    SlotState::Completed(g, parts, close) if g == generation => {
-                        Some(Some((parts, close)))
+                    SlotState::Completed(g, parts, ending) if g == generation => {
+                        Some(Some((parts, ending)))
                     }
                     SlotState::Dropped(g) if g == generation => Some(None),
                     other => {
@@ -1544,11 +1599,21 @@ mod imp {
                 self.shared.counters.unpark(st.ex.env.worker.get());
             }
             match taken {
-                Some((parts, close)) => {
+                Some((parts, ending)) => {
                     let mut old = core::mem::replace(&mut st.ex.reply.parts, parts);
                     self.shared.family.clear_parts(&mut old, self.wipe);
-                    let outcome = if close { Outcome::Close } else { Outcome::Done };
-                    self.h2_respond(io, link, id, outcome);
+                    // A later part goes out as one `call` made would; a
+                    // first reply (or first part) with its head.
+                    if part {
+                        self.h2_part(io, link, id, ending.outcome());
+                    } else {
+                        self.h2_respond(io, link, id, ending.outcome());
+                    }
+                }
+                None if part => {
+                    // The head is out: no refusal can follow it.
+                    self.end.get_or_insert(EndReason::ReplyDropped);
+                    self.h2_abort_stream(link, id, ErrorCode::INTERNAL_ERROR, RequestEnd::Dropped);
                 }
                 None => {
                     self.end.get_or_insert(EndReason::ReplyDropped);
@@ -1586,7 +1651,7 @@ mod imp {
                 .iter()
                 .filter_map(|(id, s)| match s.phase {
                     Phase2::Reading if s.ex.env.deadline <= now => Some((*id, s.phase)),
-                    Phase2::Parked { until } if until <= now => Some((*id, s.phase)),
+                    Phase2::Parked { until, .. } if until <= now => Some((*id, s.phase)),
                     Phase2::Sending { stall, .. } if stall <= now => Some((*id, s.phase)),
                     Phase2::Next if s.body_open && s.ex.env.deadline <= now => Some((*id, s.phase)),
                     #[cfg(feature = "ws")]
@@ -1615,6 +1680,11 @@ mod imp {
                     }
                     #[cfg(feature = "ws")]
                     Phase2::Tunnel => self.h2_ws_timer(io, link, id),
+                    // A part late after the head left: the reply cannot finish.
+                    Phase2::Parked { part: true, .. } => {
+                        self.h2_cancel_deferred(link, id);
+                        self.h2_abort_stream(link, id, ErrorCode::CANCEL, RequestEnd::TimedOut);
+                    }
                     _ => {
                         self.h2_cancel_deferred(link, id);
                         self.h2_refuse(
