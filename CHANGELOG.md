@@ -13,6 +13,35 @@
 
 ---
 
+## [0.12.4] - 2026-12-10
+
+### Added
+
+- `ReplyToken::complete_part`: a streamed reply's part can be made on
+  another thread. Defer in the call for the part, add the part through the
+  token, and hand it over; serve-net calls the service again for the next
+  part once the client has taken it. `complete` hands over the last part.
+
+### Changed
+
+- Under `Offload`, an `Io` or `Cpu` service that streams its reply makes
+  every part on the pool, over HTTP/1.1 and HTTP/2. Before, `More` from a
+  job was answered with a 500, and deferring a later part closed the
+  connection.
+
+### Fixed
+
+- Over HTTP/2, when two streams' deferred replies completed while the
+  connection was writing, one stream could miss its wake-up and wait until
+  `reply_timeout`. Every wake now picks up each reply that has arrived.
+- A WebSocket push posted while a drain began could hide the drain's
+  wake-up, so the 1001 waited for the connection to go idle. Any wake-up
+  now checks for the drain.
+- `ReplyToken::complete` could answer `Busy` for a reply the connection had
+  already taken, so a retry sent an empty reply. It now returns `Ok` then.
+
+---
+
 ## [0.12.3] - 2026-12-10
 
 ### Fixed
@@ -1019,7 +1048,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.3...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.4...HEAD
+[0.12.4]: https://github.com/jamesgober/serve-net/compare/v0.12.3...v0.12.4
 [0.12.3]: https://github.com/jamesgober/serve-net/compare/v0.12.2...v0.12.3
 [0.12.2]: https://github.com/jamesgober/serve-net/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/jamesgober/serve-net/compare/v0.12.0...v0.12.1

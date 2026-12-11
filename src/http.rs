@@ -759,8 +759,15 @@ impl Reply<HttpFamily> {
     ///
     /// Once the head has left no refusal can follow it, so a panic, a denial,
     /// a timeout, or a service error closes the connection abortively and
-    /// the client sees a truncated body. A streamed reply cannot be deferred
-    /// and stays on the worker: it does not run through `Offload`.
+    /// the client sees a truncated body.
+    ///
+    /// A part can be made on another thread, as a whole reply can: defer in
+    /// that call ([`defer`](Self::defer)), add the part through the token, and
+    /// hand it over with [`ReplyToken::complete_part`](crate::ReplyToken::complete_part),
+    /// or with [`complete`](crate::ReplyToken::complete) for the last part.
+    /// The part must still come within `reply_timeout`. Under `Offload` an
+    /// `Io` or `Cpu` service makes every part on the pool. While a streamed
+    /// request body is read, the calls for its pieces stay on the worker.
     ///
     /// Cost: one call and one copy per part, nothing per byte held back.
     ///

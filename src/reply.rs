@@ -13,6 +13,7 @@ use crate::sync::Mutex;
 use crate::engine::Family;
 use crate::hooks::JobService;
 use crate::net::ConnectionId;
+use crate::service::Outcome;
 
 /// The wake token serve-net uses for deferred replies.
 pub(crate) const WAKE_REPLY: u32 = 1;
@@ -36,15 +37,36 @@ pub(crate) trait Waker: Send + Sync + 'static {
     fn post(&self, connection: ConnectionId, token: u32, value: u64) -> Result<(), PostFail>;
 }
 
+/// How a completed reply goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// The reply, or a streamed reply's last part.
+    Done,
+    /// As `Done`, and the connection closes after it.
+    Close,
+    /// A streamed reply's part: the service is called again for the next.
+    More,
+}
+
+impl Ending {
+    /// What `call` would have returned for the same reply.
+    pub(crate) fn outcome(self) -> Outcome {
+        match self {
+            Ending::Done => Outcome::Done,
+            Ending::Close => Outcome::Close,
+            Ending::More => Outcome::More,
+        }
+    }
+}
+
 /// The state of one connection's deferred reply.
 pub(crate) enum SlotState<P> {
     /// Nothing is deferred.
     Idle,
     /// A reply with this generation is outstanding.
     Waiting(u64),
-    /// The reply with this generation was completed; the flag closes the
-    /// connection after it.
-    Completed(u64, P, bool),
+    /// The reply with this generation was completed, and how it goes on.
+    Completed(u64, P, Ending),
     /// The token of this generation was dropped without completing.
     Dropped(u64),
 }
@@ -231,7 +253,21 @@ impl<F: Family> ReplyToken<F> {
     /// `Expired` when nobody waits any more; `Busy` when the worker's
     /// completion queue is full.
     pub fn complete(self) -> Result<(), CompleteError<F>> {
-        self.finish(false)
+        self.finish(Ending::Done)
+    }
+
+    /// Hands over one part of a streamed reply and asks for the next, as
+    /// `Outcome::More` does from `call`: serve-net sends the part, with the
+    /// head if it has not left, and calls the service again once the client
+    /// has taken it. [`complete`](Self::complete) sends the last part.
+    /// A reply that is not streamed is answered with the 500 refusal, as
+    /// `More` from `call` is.
+    ///
+    /// # Errors
+    ///
+    /// As for [`complete`](Self::complete).
+    pub fn complete_part(self) -> Result<(), CompleteError<F>> {
+        self.finish(Ending::More)
     }
 
     /// Lets a service inside an offload job defer this reply further.
@@ -257,9 +293,8 @@ impl<F: Family> ReplyToken<F> {
         }
     }
 
-    /// [`complete`](Self::complete), closing the connection after the reply
-    /// when `close` is set.
-    pub(crate) fn finish(mut self, close: bool) -> Result<(), CompleteError<F>> {
+    /// [`complete`](Self::complete), going on as `ending` says.
+    pub(crate) fn finish(mut self, ending: Ending) -> Result<(), CompleteError<F>> {
         let Some(inner) = self.inner.take() else {
             return Err(CompleteError::Expired(self));
         };
@@ -272,7 +307,7 @@ impl<F: Family> ReplyToken<F> {
                 self.inner = Some(inner);
                 return Err(CompleteError::Expired(self));
             }
-            *state = SlotState::Completed(inner.generation, parts, close);
+            *state = SlotState::Completed(inner.generation, parts, ending);
         }
         match inner
             .slot
@@ -281,18 +316,21 @@ impl<F: Family> ReplyToken<F> {
         {
             Ok(()) => Ok(()),
             Err(fail) => {
-                // Take the reply back so the caller can retry or drop it.
+                // Take the reply back so the caller can retry or drop it,
+                // unless the connection took it between the store and the
+                // post (it looks at its slots on every wake and when it
+                // parks): then it was delivered, and the slot may already
+                // wait for the next part, which must not be touched.
                 let mut state = inner.slot.lock();
-                let parts =
-                    match core::mem::replace(&mut *state, SlotState::Waiting(inner.generation)) {
-                        SlotState::Completed(_, p, _) => p,
-                        other => {
-                            *state = other;
-                            F::Parts::default()
-                        }
-                    };
-                if fail == PostFail::Stopped {
-                    *state = SlotState::Idle;
+                let parts = match core::mem::replace(&mut *state, SlotState::Idle) {
+                    SlotState::Completed(g, p, _) if g == inner.generation => p,
+                    other => {
+                        *state = other;
+                        return Ok(());
+                    }
+                };
+                if fail == PostFail::Full {
+                    *state = SlotState::Waiting(inner.generation);
                 }
                 drop(state);
                 self.reply = Some(Reply::new(parts));
@@ -362,3 +400,67 @@ impl<F: Family> fmt::Display for CompleteError<F> {
 }
 
 impl<F: Family> std::error::Error for CompleteError<F> {}
+
+#[cfg(all(test, feature = "http1"))]
+mod tests {
+    use std::sync::{Mutex as StdMutex, Weak};
+
+    use super::*;
+    use crate::http::{HttpFamily, HttpParts};
+
+    /// A queue that is full, after the connection took the completion and
+    /// deferred its next part: the race between the store and the post.
+    struct TakenThenFull(StdMutex<Weak<DeferSlot<HttpParts>>>);
+
+    impl Waker for TakenThenFull {
+        fn post(&self, _: ConnectionId, _: u32, value: u64) -> Result<(), PostFail> {
+            if let Some(slot) = self.0.lock().unwrap().upgrade() {
+                let mut state = slot.lock();
+                assert!(matches!(*state, SlotState::Completed(g, ..) if g == value));
+                *state = SlotState::Waiting(value + 1);
+            }
+            Err(PostFail::Full)
+        }
+    }
+
+    fn deferred(waker: Arc<dyn Waker>) -> (Arc<DeferSlot<HttpParts>>, ReplyToken<HttpFamily>) {
+        let connection = ConnectionId::new(1).unwrap();
+        let slot = Arc::new(DeferSlot::new(waker, connection));
+        let mut reply: Reply<HttpFamily> = Reply::new(HttpParts::default());
+        reply.link = Some(Link {
+            slot: Arc::clone(&slot),
+            generation: 7,
+        });
+        let token = reply.defer();
+        (slot, token)
+    }
+
+    #[test]
+    fn test_full_queue_after_the_connection_took_the_reply_is_ok() {
+        let waker = Arc::new(TakenThenFull(StdMutex::new(Weak::new())));
+        let (slot, token) = deferred(waker.clone());
+        *waker.0.lock().unwrap() = Arc::downgrade(&slot);
+        assert!(token.finish(Ending::More).is_ok());
+        // The next part's wait is left alone.
+        assert!(matches!(*slot.lock(), SlotState::Waiting(8)));
+    }
+
+    struct Full;
+
+    impl Waker for Full {
+        fn post(&self, _: ConnectionId, _: u32, _: u64) -> Result<(), PostFail> {
+            Err(PostFail::Full)
+        }
+    }
+
+    #[test]
+    fn test_full_queue_gives_the_reply_back_and_waits_again() {
+        let (slot, mut token) = deferred(Arc::new(Full));
+        token.reply().text(200, "kept");
+        let Err(CompleteError::Busy(mut back)) = token.finish(Ending::Done) else {
+            panic!("expected Busy");
+        };
+        assert!(matches!(*slot.lock(), SlotState::Waiting(7)));
+        assert_eq!(back.reply().parts().body(), b"kept");
+    }
+}

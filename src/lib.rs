@@ -8,7 +8,7 @@
 //!
 //! ## Status
 //!
-//! `0.12.3`: HTTP/1.1, and HTTP/2 through h2-net (feature `h2`), over
+//! `0.12.4`: HTTP/1.1, and HTTP/2 through h2-net (feature `h2`), over
 //! net-io's reactor (or its blocking pool), directly,
 //! over TLS, behind a reverse proxy, or on a Unix socket, with WebSocket
 //! upgrades (feature `ws`), streaming bodies and replies, an offload pool, live reload, and restarts that drop nothing. The public API is locked in `docs/API.md`, and the design behind
