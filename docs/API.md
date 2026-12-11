@@ -944,7 +944,7 @@ How clients reach a listener, and therefore where the real client comes from. Ex
 |---|---|---|
 | P0 | 2 | `0.3.0` (`Direct`, `Proxy` with forwarded headers); `0.4.0` (`DirectTls`, `Proxy` with PROXY protocol, `Unix`); `0.13.0` (`FastCgi`) |
 
-Errors (at `build`): `ForwardedOnDirect`, `TwoClientSources`, `PublicBind`, `TrustEmpty`, `TrustWildcard`, `TrustTooBroad`, `FastCgiTrust`, `TlsOnFastCgi`, `TlsWithoutAcceptor`, `PeerCredentialsUnavailable`.
+Errors (at `build`): `TwoClientSources`, `PublicBind`, `TrustEmpty`, `TrustWildcard`, `TrustTooBroad`, `FastCgiTrust`, `TlsOnFastCgi`, `TlsWithoutAcceptor`, `PeerCredentialsUnavailable`.
 
 ### `ProxySource`
 
@@ -2435,7 +2435,7 @@ impl RuleId { pub const fn as_str(self) -> &'static str; }   // stable snake_cas
 | Rule | Refuses | Override |
 |---|---|---|
 | `PublicBind` | a TCP listener with `Proxy` or `FastCgi` ingress on an unspecified (`0.0.0.0`, `::`) or public address. Allowed without override: loopback, private ranges (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local, Unix paths, descriptor 0. An inherited listener's `fallback_bind` address is checked at build, and the address of an inherited or handed-off socket at bind, once net-io reports it, before the door opens (0.8.0; before, passed sockets were not checked) | `allow_public_bind(reason)` |
-| `ForwardedOnDirect` | forwarded-header trust on a `Direct` listener | none |
+| `ForwardedOnDirect` | forwarded-header trust on a `Direct` listener. Never returned: forwarded-header trust is given only through `Ingress::Proxy`, and `Direct` and `DirectTls` carry none, so the configuration cannot be written. The name stays for the rule's number and its log name | none |
 | `FastCgiTrust` | a FastCGI TCP listener with an empty trust list | none |
 | `TrustWildcard` | a trust entry of prefix length 0 | none |
 | `TrustTooBroad` | IPv4 entries shorter than /8, IPv6 entries shorter than /32 | `allow_broad_trust(reason)` |

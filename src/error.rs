@@ -17,6 +17,12 @@ pub enum RuleId {
     /// A proxy or FastCGI listener on an unspecified or public address.
     PublicBind,
     /// Forwarded-header trust on a direct listener.
+    ///
+    /// Never returned: forwarded-header trust is given only through
+    /// `Ingress::Proxy`, and `Ingress::Direct` and `Ingress::DirectTls` carry
+    /// none, so the configuration this rule refuses cannot be written. The
+    /// rule keeps its name so validation rule V-2 and its log name stay
+    /// stable.
     ForwardedOnDirect,
     /// A FastCGI TCP listener with an empty trust list.
     FastCgiTrust,
