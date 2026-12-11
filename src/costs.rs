@@ -170,6 +170,101 @@ fn test_cost_in_flight_cap_take_and_release() {
     }
 }
 
+/// P-6, serve-net's part: one busy refusal on a keep-alive connection, from
+/// the request's bytes to the 503 written and the connection reading again,
+/// in memory (http-net's parse and write included; net-io and the system
+/// calls are not). A served request of the same shape for comparison.
+#[cfg(feature = "http1")]
+#[test]
+#[ignore = "a timing loop; run by hand with --release and --nocapture"]
+fn test_cost_busy_refusal_in_memory() {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::client::ClientInfo;
+    use crate::config::{KeepAlive, Profile, ProfileId};
+    use crate::conn::{Conn, Step};
+    use crate::testing::{SimIo, shared_with};
+    use crate::{
+        Admit, Admitted, Envelope, HookSet, InFlightCap, Inline, NoCheckpoint, NoObserver, Scheme,
+        Shed, WorkerId,
+    };
+
+    struct Never;
+    impl Admit for Never {
+        fn admit(&self, _w: WorkerId, _e: &Envelope) -> Result<Admitted, Shed> {
+            Err(Shed {
+                retry_after: Some(Duration::from_secs(1)),
+                close: false,
+            })
+        }
+        fn release(&self, _w: WorkerId, _e: &Envelope, _a: Admitted) {}
+    }
+
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: open\r\n\r\n";
+    #[allow(clippy::type_complexity)] // the hook set's eight slots
+    fn hooks<A: Admit>(
+        admit: A,
+    ) -> HookSet<
+        A,
+        Inline,
+        NoCheckpoint,
+        NoObserver,
+        crate::net::AllowAll,
+        crate::net::NoopSink,
+        crate::net::NoControl,
+        net_io::NoTls,
+    > {
+        HookSet {
+            admit,
+            dispatch: Inline,
+            checkpoint: NoCheckpoint,
+            observer: NoObserver,
+            control: Arc::new(crate::net::NoControl),
+            gate: crate::net::AllowAll,
+            events: crate::net::NoopSink,
+            tls: net_io::NoTls,
+        }
+    }
+    fn run<A: Admit>(label: &str, admit: A, want: &str) {
+        let site = crate::handler(|_req, reply| {
+            reply.text(200, "hello world");
+        });
+        let forever =
+            Profile::new(ProfileId(0)).keep_alive(KeepAlive::new().max_requests(u32::MAX));
+        let (shared, _) = shared_with(site, forever, None, Scheme::Http, hooks(admit));
+        let mut io = SimIo::new(Instant::now());
+        let client = ClientInfo::direct(SocketAddr::from(([127, 0, 0, 1], 40000)), false);
+        let mut conn = Conn::new(shared, 0, io.connection, client, io.now, io.worker);
+        assert_eq!(conn.on_open(&mut io, false), Step::Read);
+        let mut one = || {
+            let (n, mut step) = conn.on_data(&mut io, black_box(GET));
+            while step == Step::Write {
+                step = conn.on_writable(&mut io);
+            }
+            assert!(
+                n == GET.len() && step == Step::Read,
+                "{step:?} {n} {}",
+                String::from_utf8_lossy(&io.written)
+            );
+            io.written.clear();
+        };
+        one();
+        let ns = ns_per(2_000_000, &mut one);
+        let (n, _) = conn.on_data(&mut io, GET);
+        assert_eq!(n, GET.len());
+        assert!(io.written.starts_with(want.as_bytes()), "{label}");
+        eprintln!("{label}: {ns:.0} ns");
+    }
+    run("busy refusal, in memory", Never, "HTTP/1.1 503 ");
+    run(
+        "served request of the same shape, in memory",
+        InFlightCap::new(),
+        "HTTP/1.1 200 ",
+    );
+}
+
 #[cfg(feature = "http1")]
 #[test]
 #[ignore = "a timing loop; run by hand with --release and --nocapture"]
