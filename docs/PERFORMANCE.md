@@ -61,6 +61,7 @@ reply's deferral link kept between calls.
 | Control checkpoint, nothing changed (P-8, NFR-11) | at most 2 ns | 0.32 ns |
 | Snapshot reader, nothing changed | | 0.30 ns |
 | Trusted walk, 3-entry `X-Forwarded-For` (P-9) | at most 100 ns | 41 ns for the walk alone over a parsed head, in a loop (61 ns in 0.11.5; `test_walk_cost_on_a_parsed_head`, run by hand). As the difference of two request benchmarks (`keep_alive_get_xff_3_entries` less `keep_alive_get_xff_header_direct`), about 85 ns in four interleaved rounds, where the same rounds gave the 0.11.5 walk about 115 ns. That difference moves by 30 ns or more between rounds on this machine. With the walk replaced by a fixed answer the two benchmarks are level, so all of it is the walk, which costs more inside a request than in a loop that keeps its branches and data hot. One entry (`keep_alive_get_xff_1_entry`) is about 25 ns cheaper than three, and a peer the listener does not trust (`keep_alive_get_xff_untrusted_peer`) costs nothing measurable. Met |
+| Busy refusal, serve-net's own work (P-6, T-24) | at most 2 us | 153 to 154 ns on Linux, 176 ns on Windows: in memory, from the request's bytes to the 503 written and the connection reading again, http-net's parse and write included (205 ns for a served request of the same shape; `test_cost_busy_refusal_in_memory`, run by hand). The whole process at 10x: the overload section |
 | `InFlightCap` take and release (NFR-12) | at most 5 ns | 2.3 ns; 2.9 ns on a worker's own half of a profile cap. Borrowed from the profile's shared rest, or on the shared counter a profile cap under 64 per worker uses: 9.2 ns, two atomic read-modify-writes, the least a shared counter takes (D-149, D-170); up to about 115 ns with four workers taking from it back to back. Inside a request, within noise of the request without a cap |
 | Soft connection caps, per connection | 5-20 ns [est.] | 48 ns on Linux, 61 ns on Windows; with a profile cap 62 ns and 75 ns. Seats taken at accept, settled by the head, given back at close, including the seat's one allocation. Nothing per request |
 | `wipe_buffers` (T-36) | 50-100 ns per 2 KiB [est.] | 6.3 ns per 2 KiB, 47 ns per 16 KiB, 255 ns per 64 KiB; Windows the same within 5% |
@@ -237,12 +238,17 @@ CPU per refusal is the overload phase's server CPU less what the admitted reques
 unloaded phase, over the refusals. Before 0.12.6 every busy refusal closed the connection
 (`dev/PLAN.md` D-169), so the refused client's next request was a new connection and the requests it
 had pipelined were lost: the server spent most of the overload on connection set-up and tear-down,
-and the admitted requests waited behind it. P-7 is met. P-6's 2 us per refusal [est.] is not: about
-6 us is the kernel's two loopback system calls per refusal (a read, and a write that delivers to the
-generator on the same machine), and 3.4 to 4 us is user time, which the performance pass profiles
-next. At half the cap's rate 2% to 4% of requests are refused: `InFlightCap` gives each of the 8
-workers a share of 8 against an average of 4 in flight, and with arrivals from many independent
-clients a worker's count passes 8 about that often.
+and the admitted requests waited behind it. P-7 is met.
+
+Of the 9.7 us a refusal costs the whole process, about 6 us is system time: the kernel's two
+loopback system calls per refusal (a read, and a write that delivers to the generator on the same
+machine) and the wake. The 3.4 to 4 us of user time, sampled on the worker threads with
+`perf_event_open` (cycles, user mode, about 170,000 samples over 10 s): net-io and std 52%, libc and
+the vdso 19% (system call wrappers, copies, the clock), serve-net 17%, http-net and parse-net 12%.
+P-6 counts serve-net's own work, as P-1 does for a request (`dev/PLAN.md` D-171): 153 to 154 ns on
+Linux in memory, below. In the loaded server serve-net's share is about 0.65 us, the cost of cold
+per-connection state over 1,024 connections, spread so thin that no line takes more than 0.75%. At
+half the cap's rate 0.12.6 refused 2% to 4% of requests; 0.12.7 refuses none (next section).
 
 ## Admission under the cap's rate (`InFlightCap`)
 
@@ -302,6 +308,5 @@ tear-down and the hand-off to a thread; the canned 503 is a small part of the us
 
 | Target | Why | When |
 |---|---|---|
-| Idea I-6: a damper while refusing | measured on the overload benchmark | with P-6 |
 | P-12: the blocking driver against http-net's blocking server | needs a load generator | with the competitor runs |
 | P-13, NFR-4: idle wake-ups | needs a wake-up counter from net-io | 0.7 soak |

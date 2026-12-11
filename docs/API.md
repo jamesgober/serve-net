@@ -2027,7 +2027,7 @@ The default admission control: a real cap on requests in flight per worker and p
 
 | Grade | Tier | Version | Cost |
 |---|---|---|---|
-| P0 | 2 | `0.3.0` (`reserve` `0.5.0`) | take and release under 5 ns [est.]; a refusal about 1-2 µs including the write [est.] |
+| P0 | 2 | `0.3.0` (`reserve` `0.5.0`) | take and release 2.3 to 9.2 ns (D-149, D-170); a refusal 154 ns of serve-net's own work including the write (D-171) |
 
 ```rust
 use serve_net::{InFlightCap, Lane, ListenerSpec, Server};
