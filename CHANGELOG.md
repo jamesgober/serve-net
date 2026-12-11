@@ -13,6 +13,33 @@
 
 ---
 
+## [0.12.5] - 2026-12-10
+
+### Added
+
+- A streamed request body's piece can be taken on another thread. In the
+  call for a piece, defer the reply and take the piece's bytes along; the
+  token's `complete_part` asks for the next piece, as `Outcome::More` does,
+  and `complete` answers. No more of the body is read while the token is
+  out.
+
+### Changed
+
+- Under `Offload`, an `Io` or `Cpu` service with a streamed request body
+  takes every piece on the pool, over HTTP/1.1 and HTTP/2. Before, those
+  calls ran on the worker.
+- The request deadline does not run while the service holds a piece, so a
+  slow service no longer turns into a 408 for the client.
+- `testing::respond`, `TestRequest::send` and `TestConnection::send` wait
+  for a reply, part or piece completed through a token on another thread,
+  up to the profile's `reply_timeout`. Before, the harness gave up at once
+  and answered the 503 refusal, so a service that deferred to a reader or
+  storage thread could not be tested in memory.
+- net-io 0.8.12. On the blocking driver, a completion posted right behind
+  another one no longer waits for the client's next bytes.
+
+---
+
 ## [0.12.4] - 2026-12-10
 
 ### Added
@@ -1048,7 +1075,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.4...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.5...HEAD
+[0.12.5]: https://github.com/jamesgober/serve-net/compare/v0.12.4...v0.12.5
 [0.12.4]: https://github.com/jamesgober/serve-net/compare/v0.12.3...v0.12.4
 [0.12.3]: https://github.com/jamesgober/serve-net/compare/v0.12.2...v0.12.3
 [0.12.2]: https://github.com/jamesgober/serve-net/compare/v0.12.1...v0.12.2

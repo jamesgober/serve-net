@@ -4,6 +4,12 @@
 //! body policy, admission, and reply encoding, with the default hooks. A
 //! malformed request returns the refusal serve-net would send.
 //!
+//! A reply deferred to another thread works as on a server: while the
+//! request waits for its token, the harness waits for the completion, up to
+//! the profile's `reply_timeout` (30 seconds by default) in real time. A
+//! token that is never completed is the 503 refusal after that wait, so a
+//! test of one should set a short `reply_timeout`.
+//!
 //! ```
 //! use serve_net::testing::{respond, TestRequest};
 //!
@@ -23,7 +29,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::Finished;
@@ -115,8 +121,13 @@ impl<'a> TestRequest<'a> {
             match step {
                 Step::Close | Step::Abort => break,
                 Step::Write => step = conn.on_writable(&mut io),
-                Step::Park { .. } => {
-                    if let Some((token, value)) = io.take_wake() {
+                Step::Park { until } => {
+                    let wake = if conn.awaits_reply() {
+                        io.wait_wake(until)
+                    } else {
+                        io.take_wake()
+                    };
+                    if let Some((token, value)) = wake {
                         step = conn.on_wake(&mut io, token, value);
                     } else {
                         step = conn.on_timeout(&mut io, Timeout::Park);
@@ -228,6 +239,10 @@ impl TestReply {
 /// One keep-alive connection to a service, kept across requests, for tests of
 /// keep-alive, pipelining, and per-connection behaviour.
 ///
+/// A request waiting for a token completed on another thread is waited for
+/// up to the profile's `reply_timeout`; past it, `send` returns what was
+/// written so far and the request keeps waiting for a later `send`.
+///
 /// ```
 /// use serve_net::testing::TestConnection;
 ///
@@ -298,7 +313,11 @@ impl<S: HttpService> TestConnection<S> {
                     self.conn.on_close(crate::net::CloseReason::Shutdown);
                 }
                 Step::Write => step = self.conn.on_writable(&mut self.io),
-                Step::Park { .. } => match self.io.take_wake() {
+                Step::Park { until } => match if self.conn.awaits_reply() {
+                    self.io.wait_wake(until)
+                } else {
+                    self.io.take_wake()
+                } {
                     Some((token, value)) => step = self.conn.on_wake(&mut self.io, token, value),
                     None => break,
                 },
@@ -496,6 +515,9 @@ pub(crate) struct SimIo {
 pub(crate) struct SimWaker {
     pub(crate) posted: Mutex<VecDeque<(ConnectionId, u32, u64)>>,
     pub(crate) full: std::sync::atomic::AtomicBool,
+    /// Signalled on every post, for a harness waiting on a token completed
+    /// on another thread.
+    ready: Condvar,
 }
 
 impl Waker for SimWaker {
@@ -507,6 +529,7 @@ impl Waker for SimWaker {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push_back((connection, token, value));
+        self.ready.notify_all();
         Ok(())
     }
 }
@@ -534,6 +557,23 @@ impl SimIo {
             .wakes
             .posted
             .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        q.pop_front().map(|(_, t, v)| (t, v))
+    }
+
+    /// The next wake, waiting for one in real time until the simulated clock
+    /// would reach `until`: a deferred reply completed on another thread.
+    pub(crate) fn wait_wake(&mut self, until: Instant) -> Option<(u32, u64)> {
+        let wait = until.saturating_duration_since(self.now);
+        let q = self
+            .wakes
+            .posted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (mut q, _) = self
+            .wakes
+            .ready
+            .wait_timeout_while(q, wait, |q| q.is_empty())
             .unwrap_or_else(PoisonError::into_inner);
         q.pop_front().map(|(_, t, v)| (t, v))
     }

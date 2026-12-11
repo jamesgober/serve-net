@@ -919,9 +919,27 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 self.shared.family.clear_parts(&mut old, self.wipe);
                 drop(old);
                 let outcome = ending.outcome();
-                if outcome == Outcome::More
-                    && !self.shared.family.reply_stream(&ex!(self).reply.parts)
-                {
+                let streams = self.shared.family.reply_stream(&ex!(self).reply.parts);
+                if self.body_open {
+                    // The client's time to send the body does not run while
+                    // the service holds a piece (D-164).
+                    let ex = ex!(self);
+                    ex.env.deadline += io.now().saturating_duration_since(ex.parked_at);
+                }
+                // A streamed body's piece was taken: the next is read now,
+                // from what is buffered first, as after `More` from `call`
+                // (D-164).
+                if outcome == Outcome::More && self.body_open && !streams {
+                    self.state = State::ReadBody;
+                    io.set_phase(Phase::Receiving);
+                    io.set_exchange_deadline(Some(ex!(self).env.deadline));
+                    return self.process(io, &[]).1;
+                }
+                // Answered before the body ended: the rest is not read.
+                if outcome != Outcome::More && self.body_open {
+                    self.drop_rest_of_body();
+                }
+                if outcome == Outcome::More && !streams {
                     self.shared.observer.service_error(
                         &ex!(self).env,
                         "More returned with nothing left to wait for",
@@ -950,6 +968,9 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 step
             }
             Some(None) => {
+                if self.body_open {
+                    self.drop_rest_of_body();
+                }
                 self.end = Some(EndReason::ReplyDropped);
                 self.refuse(io, RefusalKind::Internal, 500, None, RequestEnd::Dropped)
             }
@@ -961,6 +982,9 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         match (which, self.state) {
             (Timeout::Park, State::Parked { .. }) => {
                 self.cancel_deferred();
+                if self.body_open {
+                    self.drop_rest_of_body();
+                }
                 self.end = Some(EndReason::ReplyTimeout);
                 // Nothing of the reply left: the client may try again (D-126).
                 self.refuse(
@@ -1114,6 +1138,13 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     /// The connection switched protocols (a WebSocket, after its 101).
     pub(crate) fn is_upgraded(&self) -> bool {
         self.state == State::Upgraded
+    }
+
+    /// Whether the connection waits for a deferred reply (or a part or a
+    /// piece taken through a token).
+    #[cfg(feature = "http1")]
+    pub(crate) fn awaits_reply(&self) -> bool {
+        matches!(self.state, State::Parked { .. })
     }
 
     fn current_step(&self) -> Step {
@@ -1584,15 +1615,9 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             wipe,
             streaming,
         );
-        // A streamed body stays on the worker: its pieces share the
-        // connection's state. A streamed reply's parts go through the
-        // dispatcher as any call does, so `Offload` makes each on the pool
-        // (D-162).
-        let job = if self.chunk.is_some() {
-            ex!(self).reply.job.take()
-        } else {
-            None
-        };
+        // Every call goes through the dispatcher, a streamed reply's parts
+        // (D-162) and a streamed body's pieces (D-164) too, so `Offload`
+        // makes each on the pool.
         let mut panicked = false;
         let outcome = {
             let listener = self
@@ -1638,9 +1663,6 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 },
             }
         };
-        if job.is_some() {
-            ex!(self).reply.job = job;
-        }
         if panicked {
             ex!(self).reply.link = None;
             self.shared
@@ -1689,26 +1711,9 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         }
         let mid_body = self.chunk == Some(false);
         if ex!(self).reply.deferred {
-            if self.reply_stream && self.chunk.is_some() {
-                // While a streamed body is read its pieces drive the calls:
-                // a part cannot wait for a token then.
-                self.shared.observer.service_error(
-                    &ex!(self).env,
-                    "a streamed reply was deferred while its body was read",
-                );
-                self.cancel_deferred();
-                self.end = Some(EndReason::ServiceClosed);
-                return self.refuse(
-                    io,
-                    RefusalKind::Internal,
-                    500,
-                    None,
-                    RequestEnd::Refused(RefusalKind::Internal),
-                );
-            }
-            if mid_body {
-                self.drop_rest_of_body();
-            }
+            // A piece's call may defer too (D-164): the body is not read
+            // while the connection waits, and the completion says whether
+            // the service wants the next piece.
             if outcome != Outcome::Deferred {
                 self.shared.observer.service_error(
                     &ex!(self).env,
@@ -1720,6 +1725,9 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             if !self.shared.counters.park(worker, cap) {
                 // Past the per-worker cap (T-26): the token can only expire,
                 // and the client gets the busy refusal (D-111).
+                if mid_body {
+                    self.drop_rest_of_body();
+                }
                 self.cancel_deferred();
                 ex!(self).reply.link = None;
                 self.end = Some(EndReason::Shed);
@@ -1737,6 +1745,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 );
             }
             ex!(self).parked = true;
+            ex!(self).parked_at = io.now();
             self.count(io, Count::Deferred);
             let until = io.now() + self.limits().reply_timeout;
             self.state = State::Parked {

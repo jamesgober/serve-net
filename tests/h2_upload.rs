@@ -9,16 +9,17 @@
 #[path = "support/h2c.rs"]
 mod h2c;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use h2_net::ErrorCode;
 use h2_net::frame::SettingId;
 use serve_net::engine::RefusalKind;
 use serve_net::{
-    BodyPolicy, EngineChoice, Envelope, Finished, HeadAction, HttpBody, HttpHead, HttpReply,
-    HttpRequest, HttpService, Ingress, Limits, ListenerSpec, Observer, Outcome, Profile, ProfileId,
-    ProxySource, RequestEnd, Server, TrustedProxies,
+    BodyPolicy, CompleteError, EngineChoice, Envelope, Finished, HeadAction, HttpBody, HttpHead,
+    HttpReply, HttpRequest, HttpService, Ingress, Limits, ListenerSpec, Observer, Offload,
+    OffloadJob, OffloadPool, Outcome, Profile, ProfileId, ProxySource, ReplyToken, RequestEnd,
+    Server, TrustedProxies, WorkClass,
 };
 
 use h2c::H2c;
@@ -48,6 +49,10 @@ impl Observer for Errors {
 struct Seen {
     pieces: Mutex<Vec<(String, Vec<u8>, bool)>>,
     ends: Mutex<Vec<RequestEnd>>,
+    /// Tokens `/later-never` keeps.
+    kept: Mutex<Vec<ReplyToken>>,
+    /// The threads the pieces' calls ran on.
+    threads: Mutex<Vec<String>>,
 }
 
 impl Seen {
@@ -92,6 +97,9 @@ impl HttpService for Upload {
             .lock()
             .unwrap()
             .push((path.clone(), bytes.to_vec(), last));
+        if path.starts_with("/later") {
+            return later(&self.0, path, bytes.to_vec(), last, reply);
+        }
         match path.as_str() {
             "/early" if !last => {
                 reply.text(200, "enough");
@@ -113,6 +121,66 @@ impl HttpService for Upload {
     fn done(&self, _env: &Envelope, finished: &Finished) {
         self.0.ends.lock().unwrap().push(finished.end);
     }
+}
+
+/// Completes `token` as a part or as the reply, again while the worker's
+/// completion queue is full, as a service would.
+fn hand_over(mut token: ReplyToken, last: bool) {
+    loop {
+        let done = if last {
+            token.complete()
+        } else {
+            token.complete_part()
+        };
+        match done {
+            Ok(()) => return,
+            Err(CompleteError::Busy(back)) => token = back,
+            Err(_) => return,
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Every piece's call defers, and another thread takes the piece:
+/// `/later` asks for the next through the token and answers the length
+/// after the last; `/later-echo` sends each piece back as a part;
+/// `/later-early` answers from the first piece; `/later-drop` drops the
+/// first piece's token; `/later-never` keeps it.
+fn later(
+    seen: &Arc<Seen>,
+    path: String,
+    bytes: Vec<u8>,
+    last: bool,
+    reply: &mut HttpReply,
+) -> Outcome {
+    let mut token = reply.defer();
+    if path == "/later-never" {
+        seen.kept.lock().unwrap().push(token);
+        return Outcome::Deferred;
+    }
+    let seen = Arc::clone(seen);
+    std::thread::spawn(move || {
+        let pause = if path == "/later-slow" { 400 } else { 2 };
+        std::thread::sleep(Duration::from_millis(pause));
+        match path.as_str() {
+            "/later-drop" => drop(token),
+            "/later-early" => {
+                token.reply().text(200, "enough");
+                hand_over(token, true);
+            }
+            "/later-echo" => {
+                token.reply().stream().send(&bytes);
+                hand_over(token, last);
+            }
+            _ if last => {
+                let len = seen.whole(&path).len();
+                token.reply().text(200, &len.to_string());
+                hand_over(token, true);
+            }
+            _ => hand_over(token, false),
+        }
+    });
+    Outcome::Deferred
 }
 
 fn serve_with(limits: Option<Limits>) -> (Arc<Seen>, Errors, serve_net::Running) {
@@ -454,5 +522,275 @@ fn test_h2_upload_that_stops_mid_echo_resets_the_stream() {
     c.request(3, "GET", "/after");
     assert!(c.until(|c| c.finished(3)));
     assert_eq!(c.answers[&3].status, Some(200));
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+/// Each piece is taken on another thread through a token, and the next is
+/// handed over only once the token asked for it, beside another stream.
+#[test]
+fn test_h2_upload_pieces_completed_through_a_token() {
+    let (seen, errors, server) = serve();
+    let mut c = client(&server);
+    c.open(1, "POST", "/later");
+    c.open(3, "POST", "/later-b");
+    for (i, piece) in [b"abc", b"def", b"ghi"].iter().enumerate() {
+        c.data(1, *piece, false);
+        c.data(3, *piece, false);
+        assert!(
+            c.until(|_| seen.whole("/later").len() == 3 * (i + 1)
+                && seen.whole("/later-b").len() == 3 * (i + 1)),
+            "piece {i} never came"
+        );
+    }
+    c.data(1, b"", true);
+    c.data(3, b"jk", true);
+    assert!(c.until(|c| c.finished(1) && c.finished(3)));
+    assert_eq!(c.answers[&1].status, Some(200));
+    assert_eq!(body_text(&c, 1), "9");
+    assert_eq!(body_text(&c, 3), "11");
+    assert!(c.answers[&1].reset.is_none() && c.answers[&3].reset.is_none());
+    assert_eq!(seen.whole("/later"), b"abcdefghi");
+    let pieces = seen.of("/later");
+    assert!(pieces.last().is_some_and(|p| p.1 && p.0.is_empty()));
+    // The connection goes on.
+    c.request(5, "GET", "/after");
+    assert!(c.until(|c| c.finished(5)));
+    assert_eq!(c.answers[&5].status, Some(200));
+    assert!(errors.0.lock().unwrap().is_empty());
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+/// A body well past the stream's window, its pieces taken through tokens:
+/// it arrives whole, so the window is given back as pieces are taken.
+#[test]
+fn test_h2_upload_pieces_through_a_token_past_the_window() {
+    const STEP: usize = 64 * 1024;
+    let limits = Limits::default().max_body(2 * 1024 * 1024);
+    let (seen, errors, server) = serve_with(Some(limits));
+    let mut c = client(&server);
+    c.open(1, "POST", "/later-big");
+    for step in 1..=8 {
+        for _ in 0..4 {
+            c.data(1, &[7; STEP / 4], false);
+        }
+        assert!(
+            c.until(|_| seen.whole("/later-big").len() == step * STEP),
+            "stuck at {}",
+            seen.whole("/later-big").len()
+        );
+    }
+    c.data(1, b"", true);
+    assert!(c.until(|c| c.finished(1)));
+    assert_eq!(body_text(&c, 1), (8 * STEP).to_string());
+    assert!(c.goaway.is_none());
+    assert!(errors.0.lock().unwrap().is_empty());
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+/// Both directions at once through tokens: each piece comes back as a part.
+#[test]
+fn test_h2_upload_pieces_echoed_through_a_token() {
+    let (seen, errors, server) = serve();
+    let mut c = client(&server);
+    c.open(1, "POST", "/later-echo");
+    c.data(1, b"abcd", false);
+    assert!(c.until(|c| c.answers.get(&1).is_some_and(|a| a.received == 4)));
+    c.data(1, b"efgh", true);
+    assert!(c.until(|c| c.finished(1)));
+    let a = &c.answers[&1];
+    assert_eq!(a.status, Some(200));
+    assert!(a.ended && a.reset.is_none());
+    assert_eq!(a.body, b"abcdefgh");
+    assert_eq!(seen.whole("/later-echo"), b"abcdefgh");
+    assert!(errors.0.lock().unwrap().is_empty());
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+/// A token answers before the body ended: the reply goes out and the
+/// stream is reset with `NO_ERROR`; the connection goes on.
+#[test]
+fn test_h2_upload_piece_token_answers_early() {
+    let (seen, errors, server) = serve();
+    let mut c = client(&server);
+    c.open(1, "POST", "/later-early");
+    c.data(1, b"abc", false);
+    assert!(c.until(|c| c.finished(1) && c.answers[&1].reset.is_some()));
+    assert_eq!(c.answers[&1].status, Some(200));
+    assert_eq!(body_text(&c, 1), "enough");
+    assert_eq!(c.answers[&1].reset, Some(ErrorCode::NO_ERROR));
+    c.data(1, b"more", true);
+    c.request(3, "GET", "/after");
+    assert!(c.until(|c| c.finished(3)));
+    assert_eq!(c.answers[&3].status, Some(200));
+    assert_eq!(seen.calls("/later-early"), 1);
+    assert!(errors.0.lock().unwrap().is_empty());
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+/// A piece's token dropped: the 500 refusal on that stream alone.
+#[test]
+fn test_h2_upload_piece_token_dropped_is_a_500() {
+    let (_seen, _errors, server) = serve();
+    let mut c = client(&server);
+    c.open(1, "POST", "/later-drop");
+    c.data(1, b"abc", false);
+    assert!(c.until(|c| c.finished(1)));
+    assert_eq!(c.answers[&1].status, Some(500));
+    c.request(3, "GET", "/after");
+    assert!(c.until(|c| c.finished(3)));
+    assert_eq!(c.answers[&3].status, Some(200));
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+/// A piece's token that misses `reply_timeout`: the 503 refusal on that
+/// stream alone.
+#[test]
+fn test_h2_upload_piece_out_of_time_is_a_503() {
+    let limits = Limits::default().reply_timeout(Duration::from_millis(400));
+    let (seen, _errors, server) = serve_with(Some(limits));
+    let mut c = client(&server);
+    c.open(1, "POST", "/later-never");
+    c.data(1, b"abc", false);
+    assert!(c.until_within(Duration::from_secs(5), |c| c.finished(1)));
+    assert_eq!(c.answers[&1].status, Some(503));
+    c.request(3, "GET", "/after");
+    assert!(c.until(|c| c.finished(3)));
+    assert_eq!(c.answers[&3].status, Some(200));
+    drop(seen.kept.lock().unwrap().drain(..));
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+/// A pool of named threads behind `Offload`.
+struct NamedPool(mpsc::SyncSender<OffloadJob>);
+
+impl OffloadPool for NamedPool {
+    fn try_submit(&self, _class: WorkClass, job: OffloadJob) -> Result<(), OffloadJob> {
+        self.0.try_send(job).map_err(|e| match e {
+            mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => job,
+        })
+    }
+}
+
+fn named_pool(threads: usize) -> Offload<NamedPool> {
+    let (jobs, waiting) = mpsc::sync_channel::<OffloadJob>(64);
+    let waiting = Arc::new(Mutex::new(waiting));
+    for _ in 0..threads {
+        let waiting = Arc::clone(&waiting);
+        std::thread::Builder::new()
+            .name("offload-pool".into())
+            .spawn(move || {
+                loop {
+                    let job = waiting.lock().unwrap().recv();
+                    match job {
+                        Ok(job) => job.run(),
+                        Err(_) => return,
+                    }
+                }
+            })
+            .unwrap();
+    }
+    Offload::new(NamedPool(jobs))
+}
+
+/// An `Io` service that takes a streamed body: each piece's call records
+/// its thread, and the last answers the length and whether every call ran
+/// on the pool.
+#[derive(Clone)]
+struct PooledUpload(Arc<Seen>);
+
+impl HttpService for PooledUpload {
+    const WORK: WorkClass = WorkClass::Io;
+
+    fn head(&self, _head: &HttpHead<'_>, _env: &mut Envelope) -> HeadAction {
+        HeadAction::ProceedWith(BodyPolicy::Stream)
+    }
+
+    fn call(&self, req: &HttpRequest<'_>, _env: &Envelope, reply: &mut HttpReply) -> Outcome {
+        let HttpBody::Chunk { bytes, last } = req.body() else {
+            panic!("not a piece: {:?}", req.body());
+        };
+        let path = req.path().to_owned();
+        let thread = std::thread::current().name().unwrap_or("").to_owned();
+        self.0.threads.lock().unwrap().push(thread);
+        self.0
+            .pieces
+            .lock()
+            .unwrap()
+            .push((path.clone(), bytes.to_vec(), last));
+        if !last {
+            return Outcome::More;
+        }
+        let pooled = self
+            .0
+            .threads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|t| t == "offload-pool");
+        reply.text(200, &format!("{} {pooled}", self.0.whole(&path).len()));
+        Outcome::Done
+    }
+}
+
+/// An `Io` service's body pieces are each taken on the pool over HTTP/2.
+#[test]
+fn test_h2_offloaded_upload_pieces_are_taken_on_the_pool() {
+    let seen = Arc::new(Seen::default());
+    let server = Server::builder()
+        .listener(
+            ListenerSpec::tcp("edge", "127.0.0.1:0").ingress(Ingress::Proxy(
+                ProxySource::forwarded_for(TrustedProxies::loopback()),
+            )),
+        )
+        .profile(Profile::new(ProfileId(0)).engine(EngineChoice::Http1OrH2ByPreface))
+        .dispatch(named_pool(2))
+        .serve(PooledUpload(Arc::clone(&seen)))
+        .unwrap();
+    let mut c = client(&server);
+    c.open(1, "POST", "/up");
+    c.data(1, b"abc", false);
+    assert!(c.until(|_| seen.whole("/up").len() == 3));
+    c.data(1, b"def", true);
+    assert!(c.until(|c| c.finished(1)));
+    assert_eq!(c.answers[&1].status, Some(200));
+    assert_eq!(body_text(&c, 1), "6 true");
+    assert!(seen.calls("/up") >= 2);
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+/// The request deadline bounds the client's time to send the body, not
+/// the service's: pieces the service holds longer in all than
+/// `request_timeout` still end in the reply.
+#[test]
+fn test_h2_upload_pieces_held_by_the_service_do_not_run_the_request_deadline() {
+    let limits = Limits::default()
+        .head_timeout(Duration::from_millis(300))
+        .request_timeout(Duration::from_secs(1))
+        .reply_timeout(Duration::from_secs(5));
+    let (seen, errors, server) = serve_with(Some(limits));
+    let mut c = client(&server);
+    let began = Instant::now();
+    // Each piece is held 400 ms; the client sends the next once it was
+    // taken, and the last bytes after an unpaused deadline had passed.
+    c.open(1, "POST", "/later-slow");
+    for piece in [b"ab", b"cd", b"ef", b"gh"] {
+        let before = seen.whole("/later-slow").len();
+        c.data(1, piece, false);
+        assert!(
+            c.until(|_| seen.whole("/later-slow").len() == before + 2),
+            "piece at {before}: {:?}",
+            c.answers.get(&1).map(|a| a.status)
+        );
+        let _ = c.until_within(Duration::from_millis(450), |_| false);
+    }
+    c.data(1, b"", true);
+    assert!(c.until(|c| c.finished(1)));
+    assert_eq!(c.answers[&1].status, Some(200));
+    assert_eq!(body_text(&c, 1), "8");
+    assert!(
+        began.elapsed() > Duration::from_secs(1),
+        "too quick to tell"
+    );
+    assert!(errors.0.lock().unwrap().is_empty());
     let _ = server.drain(Duration::from_secs(2));
 }
