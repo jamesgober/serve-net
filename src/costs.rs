@@ -100,7 +100,7 @@ fn test_cost_in_flight_cap_take_and_release() {
     use crate::config::{Budget, KeepAlive, Limits, Profile, ProfileId, ProfileTable};
     for (label, cap) in [
         ("no profile cap", None),
-        ("a profile cap of 64, in per-worker shares", Some(64)),
+        ("a profile cap of 256, in local shares", Some(256)),
         ("a profile cap of 2, one shared counter", Some(2)),
     ] {
         let budget = match cap {
@@ -120,6 +120,53 @@ fn test_cost_in_flight_cap_take_and_release() {
             in_flight.release_at(1, &env, a);
         });
         eprintln!("InFlightCap take and release, {label}: {ns:.2} ns");
+        if cap == Some(256) {
+            // Worker 1's local share of 32 full: the next one borrows.
+            let held: Vec<_> = (0..32)
+                .map(|_| in_flight.admit_at(1, &env).unwrap())
+                .collect();
+            let ns = ns_per(20_000_000, || {
+                let a = in_flight.admit_at(black_box(1), &env).unwrap();
+                in_flight.release_at(1, &env, a);
+            });
+            eprintln!("InFlightCap take and release, {label}, borrowed: {ns:.2} ns");
+            for a in held {
+                in_flight.release_at(1, &env, a);
+            }
+            // All four workers borrowing at once, each on its own thread:
+            // the shared counter's cache line moves between cores.
+            let local: Vec<Vec<_>> = (0..4u16)
+                .map(|k| {
+                    (0..32)
+                        .map(|_| in_flight.admit_at(k, &env).unwrap())
+                        .collect()
+                })
+                .collect();
+            let per_thread = std::thread::scope(|scope| {
+                let runs: Vec<_> = (0..4u16)
+                    .map(|k| {
+                        let (cap, env) = (&in_flight, &env);
+                        scope.spawn(move || {
+                            ns_per(5_000_000, || {
+                                let a = cap.admit_at(black_box(k), env).unwrap();
+                                cap.release_at(k, env, a);
+                            })
+                        })
+                    })
+                    .collect();
+                runs.into_iter()
+                    .map(|r| r.join().unwrap())
+                    .fold(0.0, f64::max)
+            });
+            eprintln!(
+                "InFlightCap take and release, {label}, four workers borrowing at once: {per_thread:.2} ns"
+            );
+            for (k, held) in local.into_iter().enumerate() {
+                for a in held {
+                    in_flight.release_at(k as u16, &env, a);
+                }
+            }
+        }
     }
 }
 

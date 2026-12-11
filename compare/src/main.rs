@@ -15,6 +15,7 @@
 //! cargo run --release -- overload [server cpus]                the blocking pool at 10x its seats
 //! cargo run --release -- open 127.0.0.1:9000 20000 512 10       open loop: rate/s, connections, seconds
 //! cargo run --release -- reactor-overload [server cpus]        the reactor at 10x its in-flight cap
+//! cargo run --release -- reactor-admission [server cpus]       refusals under the in-flight cap's rate
 //! ```
 //!
 //! On Linux, `table 0-15 8` pins each server to CPUs 0-15 with `taskset`;
@@ -139,7 +140,7 @@ fn main() {
         Some("open-server") => {
             let addr = args[1].parse().expect("address");
             let workers = args.get(2).and_then(|w| w.parse().ok()).unwrap_or(0);
-            open::server(addr, workers);
+            open::server(addr, workers, args.get(3).is_some_and(|a| a == "one"));
         }
         Some("reactor-overload") => {
             let load_threads = args
@@ -147,6 +148,14 @@ fn main() {
                 .and_then(|t| t.parse().ok())
                 .unwrap_or_else(threads);
             open::run(args.get(1).map(String::as_str), load_threads);
+        }
+        Some("reactor-admission") => {
+            let load_threads = args
+                .get(2)
+                .and_then(|t| t.parse().ok())
+                .unwrap_or_else(threads);
+            let one = args.get(3).is_some_and(|a| a == "one");
+            open::admission(args.get(1).map(String::as_str), load_threads, one);
         }
         Some("overload-server") => {
             let addr = args[1].parse().expect("address");

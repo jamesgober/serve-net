@@ -121,10 +121,14 @@ fn loom_in_flight_shared_cap_is_exact() {
 
 #[test]
 fn loom_in_flight_reload_races_an_admission() {
-    // A reload moves a profile from a shared cap of 1 to per-worker shares
-    // of 8 while a worker admits and releases: the request gives back to the
-    // counter it took from, whichever cap it saw, and nothing stays counted.
-    loom::model(|| {
+    // A reload moves a profile from a shared cap of 1 to local shares of 32
+    // and an overflow of 64 while a worker admits and releases: the request
+    // gives back to the counter it took from, whichever cap it saw, and
+    // nothing stays counted. Filling the new shares afterwards is 96
+    // admissions on one thread, past loom's default path length.
+    let mut model = loom::model::Builder::new();
+    model.max_branches = 10_000;
+    model.check(|| {
         let table = |cap| {
             ProfileTable::compile(
                 &[Profile::new(ProfileId(0)).budget(Budget::new().max_in_flight(cap))],
@@ -135,7 +139,7 @@ fn loom_in_flight_reload_races_an_admission() {
         let mut cap = InFlightCap::new();
         cap.prepare(2, &table(1));
         let cap = Arc::new(cap);
-        let next = table(16);
+        let next = table(128);
         let reloader = {
             let cap = Arc::clone(&cap);
             thread::spawn(move || cap.reload(&next))
@@ -144,8 +148,8 @@ fn loom_in_flight_reload_races_an_admission() {
         let a = cap.admit_at(0, &env).expect("a free slot under either cap");
         cap.release_at(0, &env, a);
         reloader.join().unwrap();
-        // Under the new shares worker 0 takes exactly its 8.
-        let held: Vec<_> = (0..8).map(|_| cap.admit_at(0, &env).unwrap()).collect();
+        // Under the new shares worker 0 takes exactly its 32 and the 64.
+        let held: Vec<_> = (0..96).map(|_| cap.admit_at(0, &env).unwrap()).collect();
         assert!(cap.admit_at(0, &env).is_err(), "the share is exact");
         for a in held {
             cap.release_at(0, &env, a);

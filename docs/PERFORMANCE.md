@@ -61,7 +61,7 @@ reply's deferral link kept between calls.
 | Control checkpoint, nothing changed (P-8, NFR-11) | at most 2 ns | 0.32 ns |
 | Snapshot reader, nothing changed | | 0.30 ns |
 | Trusted walk, 3-entry `X-Forwarded-For` (P-9) | at most 100 ns | 41 ns for the walk alone over a parsed head, in a loop (61 ns in 0.11.5; `test_walk_cost_on_a_parsed_head`, run by hand). As the difference of two request benchmarks (`keep_alive_get_xff_3_entries` less `keep_alive_get_xff_header_direct`), about 85 ns in four interleaved rounds, where the same rounds gave the 0.11.5 walk about 115 ns. That difference moves by 30 ns or more between rounds on this machine. With the walk replaced by a fixed answer the two benchmarks are level, so all of it is the walk, which costs more inside a request than in a loop that keeps its branches and data hot. One entry (`keep_alive_get_xff_1_entry`) is about 25 ns cheaper than three, and a peer the listener does not trust (`keep_alive_get_xff_untrusted_peer`) costs nothing measurable. Met |
-| `InFlightCap` take and release (NFR-12) | at most 5 ns | 2.4 ns; 2.8 ns with a profile cap in per-worker shares. A profile cap under four per worker shares one counter across workers: 9.2 ns, two atomic read-modify-writes, the least a shared counter takes (D-149). Inside a request, within noise of the request without a cap |
+| `InFlightCap` take and release (NFR-12) | at most 5 ns | 2.3 ns; 2.9 ns on a worker's own half of a profile cap. Borrowed from the profile's shared rest, or on the shared counter a profile cap under 64 per worker uses: 9.2 ns, two atomic read-modify-writes, the least a shared counter takes (D-149, D-170); up to about 115 ns with four workers taking from it back to back. Inside a request, within noise of the request without a cap |
 | Soft connection caps, per connection | 5-20 ns [est.] | 48 ns on Linux, 61 ns on Windows; with a profile cap 62 ns and 75 ns. Seats taken at accept, settled by the head, given back at close, including the seat's one allocation. Nothing per request |
 | `wipe_buffers` (T-36) | 50-100 ns per 2 KiB [est.] | 6.3 ns per 2 KiB, 47 ns per 16 KiB, 255 ns per 64 KiB; Windows the same within 5% |
 | `Date` field | under 5 ns [est.] | 4.0 ns in the second the cache holds (4.4 ns on Windows); 19 ns once a second, when the field is formatted again |
@@ -243,6 +243,34 @@ generator on the same machine), and 3.4 to 4 us is user time, which the performa
 next. At half the cap's rate 2% to 4% of requests are refused: `InFlightCap` gives each of the 8
 workers a share of 8 against an average of 4 in flight, and with arrivals from many independent
 clients a worker's count passes 8 about that often.
+
+## Admission under the cap's rate (`InFlightCap`)
+
+`compare reactor-admission` runs the same server as `reactor-overload` at half, 0.7, and 0.9 of the
+cap's rate, where a cap that admits whenever the server as a whole has room refuses nothing or
+almost nothing; with `one` the server admits through a single counter all workers share, the
+reference. `OPEN_CAP` and `OPEN_SERVICE_MS` set the cap and the service time (64 and 2 ms by
+default; 512 and 16 ms offer the same rate with 64 per worker). Server on CPUs 0-7, generator on
+8-31, three rounds of 10 s after 2 s of warm-up; the 0.12.7 binary run twice. Requests refused:
+
+| | 0.5x | 0.7x | 0.9x |
+|---|---|---|---|
+| cap 64, 2 ms: 0.12.6 (a fixed share of 8 per worker) | 2.36% (1.64 to 2.95) | 9.33% (9.32 to 9.42) | 19.46% (19.32 to 20.61) |
+| cap 64, 2 ms: 0.12.7 (run 1) | 0% (0 to 0.019) | 0% (0 to 0.009) | 0.105% (0.102 to 0.134) |
+| cap 64, 2 ms: 0.12.7 (run 2) | 0% | 0% | 0.086% (0.084 to 0.094) |
+| cap 64, 2 ms: one shared counter (two runs) | 0% | 0% | 0.092% and 0.125% |
+| cap 512, 16 ms: 0.12.6 | 0% | 0% | 1.61% (1.45 to 5.22) |
+| cap 512, 16 ms: 0.12.7 (two runs) | 0% | 0% | 0% (0 to 0.021) |
+| cap 512, 16 ms: one shared counter | 0% | 0% | 0% |
+
+A fixed share refuses whenever one worker's requests bunch while others have room. 0.12.7 keeps
+half of an even split on each worker and lets a worker borrow the rest from one shared counter
+(`dev/PLAN.md` D-170). The half a worker keeps is the only waste left, and it matters only when a
+worker's count falls below it: kept local at 8 per worker, half, a quarter, and an eighth of the
+split refused 5.7% to 6.1%, 2.1%, and 0.67% at 0.9x, so a profile cap under 64 per worker uses the
+shared counter alone. Server CPU per answer is unchanged within the spread (about 68, 62, and 58 us
+at the three rates, most of it the service's timer thread and the loopback I/O), and the 10x
+overload run gives a P-7 ratio of 1.14 (1.14 to 1.17) and 9.90 us per refusal (9.73 to 9.91).
 
 ## Overload on the blocking pool (NFR-6, T-24)
 

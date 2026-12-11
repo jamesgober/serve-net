@@ -76,9 +76,9 @@ fn request_path(c: &mut Criterion) {
         conn.is_open() && behind.is_open() && untrusted.is_open(),
         "a benchmark connection closed"
     );
-    // InFlightCap: a profile cap of at least 4 per worker is split into exact
-    // per-worker shares (single writer); a smaller one is one shared counter
-    // (a compare-and-swap per admission).
+    // InFlightCap: a profile cap of at least 64 per worker keeps half of its
+    // split on each worker (single writer) and the rest to borrow; a smaller
+    // one is one shared counter (a compare-and-swap per admission).
     let capped = |n| forever.clone().budget(Budget::new().max_in_flight(n));
     let mut shares = TestConnection::with_profile(site(), capped(64));
     group.bench_function("keep_alive_get_in_flight_shares", |b| {
