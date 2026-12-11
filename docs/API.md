@@ -1,7 +1,7 @@
 # serve-net - API Reference
 
 > Reference for every public item in `serve-net`, with signatures, behaviour, errors, costs, and examples.
-> **Current release: `0.12.5`.** This document is the contract for `0.3.0` to `1.0.0`. Each item carries the version that ships it; an item marked with a later version than the current release is specified here and not yet in the crate. Names and signatures do not change after `0.2.0` without a decision-log entry in [`../dev/PLAN.md`](../dev/PLAN.md).
+> **Current release: `0.12.6`.** This document is the contract for `0.3.0` to `1.0.0`. Each item carries the version that ships it; an item marked with a later version than the current release is specified here and not yet in the crate. Names and signatures do not change after `0.2.0` without a decision-log entry in [`../dev/PLAN.md`](../dev/PLAN.md).
 
 <sub>Copyright &copy; 2026 <strong>James Gober</strong>.</sub>
 
@@ -1977,7 +1977,7 @@ pub struct Admitted { pub token: u64 }        // opaque to serve-net: a slot ind
 pub struct Shed { pub retry_after: Option<Duration>, pub close: bool }
 ```
 
-Request admission: "can this worker take this request now?". `admit` runs after `head` and before any body byte; `release` runs after `done`, exactly once per `Admitted`, on every path. Both run on the worker that owns the connection, and a connection never moves between workers, so state indexed by `worker` is written by one thread only: a per-worker counter needs no lock and no read-modify-write. `prepare` runs once in `bind`, before any worker starts, to size per-worker state. `reload` (0.11.5) runs on every reload that applies, with the new profile table, before any connection can see that table, on the reloading thread while workers go on admitting: state it changes must be atomics sized in `prepare`, and `release` must give back what its `Admitted` says, since a request admitted before the reload keeps what it took. The default keeps the start-up values. `Shed` produces the busy refusal (503) with `retry_after` (jittered by serve-net when `None`), and `close: true` ends the connection after it. Since 0.8.0 the release happens through a guard, so a panic in `done` or the observer cannot keep a permit.
+Request admission: "can this worker take this request now?". `admit` runs after `head` and before any body byte; `release` runs after `done`, exactly once per `Admitted`, on every path. Both run on the worker that owns the connection, and a connection never moves between workers, so state indexed by `worker` is written by one thread only: a per-worker counter needs no lock and no read-modify-write. `prepare` runs once in `bind`, before any worker starts, to size per-worker state. `reload` (0.11.5) runs on every reload that applies, with the new profile table, before any connection can see that table, on the reloading thread while workers go on admitting: state it changes must be atomics sized in `prepare`, and `release` must give back what its `Admitted` says, since a request admitted before the reload keeps what it took. The default keeps the start-up values. `Shed` produces the busy refusal (503) with `retry_after` (jittered by serve-net when `None`), and `close: true` ends the connection after it. With `close: false`, what `InFlightCap` returns, an HTTP/1.1 connection stays open for the next request (0.12.6) when the refused request has no body still to come and the connection could carry another request anyway: keep-alive on and not used up, no drain, no shed lane, and below the pressure at which every reply closes. Otherwise the refusal closes it, as every busy refusal did before 0.12.6, which turned a client asking again into a new connection and lost the requests it had pipelined. Over HTTP/2 a refusal answers its own stream and the connection goes on. Since 0.8.0 the release happens through a guard, so a panic in `done` or the observer cannot keep a permit.
 
 A connection gate answers a different question ("is this source behaving?") at accept; `Admit` answers "can we take more work?" per request. P0, Tier 3, `0.3.0`; the cost is the implementation's.
 
@@ -2539,6 +2539,7 @@ pub trait Engine: Send + 'static {
     fn progress(&self) -> EngineProgress;
     fn send_continue(&mut self, out: &mut OutBuf) -> Result<(), EngineError> { let _ = out; Ok(()) }
     fn refuse(&mut self, refusal: &Refusal, out: &mut OutBuf);  // never fails: an engine that cannot write closes
+    fn refuse_keeping(&mut self, refusal: &Refusal, out: &mut OutBuf) -> bool { false }   // 0.12.6: a refusal that keeps the connection, when the protocol allows; false writes nothing
     fn close_after_reply(&mut self);
     fn requests_served(&self) -> u64;
     fn remaining_input(&self) -> &[u8];                        // after an upgrade

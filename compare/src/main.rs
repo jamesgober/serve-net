@@ -13,6 +13,8 @@
 //! cargo run --release -- server serve-net 127.0.0.1:9000 [workers]
 //! cargo run --release -- load 127.0.0.1:9000 256 1 5          connections, depth (0: churn), seconds
 //! cargo run --release -- overload [server cpus]                the blocking pool at 10x its seats
+//! cargo run --release -- open 127.0.0.1:9000 20000 512 10       open loop: rate/s, connections, seconds
+//! cargo run --release -- reactor-overload [server cpus]        the reactor at 10x its in-flight cap
 //! ```
 //!
 //! On Linux, `table 0-15 8` pins each server to CPUs 0-15 with `taskset`;
@@ -27,6 +29,7 @@ use std::time::{Duration, Instant};
 use mio::net::TcpStream;
 use mio::{Events, Interest, Poll, Token};
 
+mod open;
 mod overload;
 
 const STACKS: &[&str] = &["serve-net", "hyper"];
@@ -122,6 +125,29 @@ fn main() {
             soak(Duration::from_secs_f64(hours * 3600.0), port);
         }
         Some("overload") => overload::run(args.get(1).map(String::as_str)),
+        Some("open") => {
+            let addr = args[1].parse().expect("address");
+            let rate = args[2].parse().expect("rate");
+            let conns = args[3].parse().expect("connections");
+            let secs = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(SECONDS);
+            let load_threads = args
+                .get(5)
+                .and_then(|t| t.parse().ok())
+                .unwrap_or_else(threads);
+            open::once(addr, rate, conns, secs, load_threads);
+        }
+        Some("open-server") => {
+            let addr = args[1].parse().expect("address");
+            let workers = args.get(2).and_then(|w| w.parse().ok()).unwrap_or(0);
+            open::server(addr, workers);
+        }
+        Some("reactor-overload") => {
+            let load_threads = args
+                .get(2)
+                .and_then(|t| t.parse().ok())
+                .unwrap_or_else(threads);
+            open::run(args.get(1).map(String::as_str), load_threads);
+        }
         Some("overload-server") => {
             let addr = args[1].parse().expect("address");
             let headroom = args.get(2).and_then(|h| h.parse().ok()).unwrap_or(0);

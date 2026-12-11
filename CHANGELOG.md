@@ -13,6 +13,27 @@
 
 ---
 
+## [0.12.6] - 2026-12-11
+
+### Fixed
+- A busy refusal from admission that does not ask to close (`Shed::close`
+  false, which is what the default `InFlightCap` returns) keeps an HTTP/1.1
+  keep-alive connection open for the next request, as `docs/API.md` says.
+  Before, every busy refusal closed the connection: a refused client came
+  back on a new connection, and the requests it had pipelined were lost.
+  Under ten times a reactor's capacity this cut the server's CPU per refusal
+  from about 32 us to about 10 us and brought the admitted p99 from 8.4
+  times the unloaded one to 1.3 times. A request with a body still to come,
+  a client that asked to close, a drain, a shed lane, and the pressure close
+  still close the connection.
+
+### Added
+- `Engine::refuse_keeping`, a provided method: writes a refusal that leaves
+  the connection open when the protocol allows it. The default returns
+  `false`, so other engines keep closing.
+
+---
+
 ## [0.12.5] - 2026-12-10
 
 ### Added
@@ -1075,7 +1096,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.5...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.6...HEAD
+[0.12.6]: https://github.com/jamesgober/serve-net/compare/v0.12.5...v0.12.6
 [0.12.5]: https://github.com/jamesgober/serve-net/compare/v0.12.4...v0.12.5
 [0.12.4]: https://github.com/jamesgober/serve-net/compare/v0.12.3...v0.12.4
 [0.12.3]: https://github.com/jamesgober/serve-net/compare/v0.12.2...v0.12.3

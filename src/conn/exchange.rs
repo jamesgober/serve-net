@@ -77,13 +77,16 @@ pub(crate) enum Admission {
     /// The service asked for an upgrade, and it passed admission.
     Upgrade(UpgradeTarget),
     /// Refuse the request with this status; `reason` is how the connection
-    /// ends when the protocol closes it.
+    /// ends when the protocol closes it. `keep`: the refusal may leave the
+    /// connection open for the next request (an admission shed that did not
+    /// ask to close).
     Refuse {
         kind: RefusalKind,
         status: u16,
         retry_after: Option<Duration>,
         end: RequestEnd,
         reason: EndReason,
+        keep: bool,
     },
     /// A checkpoint asked for the connection to die.
     Kill,
@@ -276,6 +279,7 @@ impl<F: Family> Exchange<F> {
                 retry_after: None,
                 end: RequestEnd::ServicePanic,
                 reason: EndReason::ServicePanic,
+                keep: false,
             };
         }
         let mut upgrade = None;
@@ -290,6 +294,7 @@ impl<F: Family> Exchange<F> {
                         retry_after: None,
                         end: RequestEnd::Refused(e.kind),
                         reason: EndReason::Refused,
+                        keep: false,
                     };
                 }
                 // The upgrade request carries no body: a declared one is 413.
@@ -306,6 +311,7 @@ impl<F: Family> Exchange<F> {
                     retry_after,
                     end: RequestEnd::Refused(RefusalKind::Service),
                     reason: EndReason::Refused,
+                    keep: false,
                 };
             }
         };
@@ -326,6 +332,7 @@ impl<F: Family> Exchange<F> {
                 retry_after: Some(Duration::from_secs(1)),
                 end: RequestEnd::Shed,
                 reason: EndReason::Shed,
+                keep: false,
             };
         }
         match shared.admit.admit(gate.worker, &self.env) {
@@ -345,6 +352,7 @@ impl<F: Family> Exchange<F> {
                     retry_after: retry,
                     end: RequestEnd::Shed,
                     reason: EndReason::Shed,
+                    keep: !shed.close,
                 };
             }
         }
@@ -357,6 +365,7 @@ impl<F: Family> Exchange<F> {
                     retry_after: None,
                     end: RequestEnd::Denied,
                     reason: EndReason::Denied,
+                    keep: false,
                 };
             }
             Verdict::Kill => return Admission::Kill,
@@ -369,6 +378,7 @@ impl<F: Family> Exchange<F> {
                     retry_after: None,
                     end: RequestEnd::Refused(RefusalKind::TooLarge),
                     reason: EndReason::ProtocolError,
+                    keep: false,
                 };
             }
         }
