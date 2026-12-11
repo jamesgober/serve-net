@@ -305,13 +305,15 @@ impl<'a> HttpRequest<'a> {
     }
 }
 
-/// A request a pool thread answers: the head, the normalized facts, the body.
+/// A request a pool thread answers: the head, the normalized facts, the body
+/// (or a streamed body's piece, and whether it is the last).
 struct OwnedRequest {
     /// `None` only inside `drop`.
     head: Option<OwnedRequestHead>,
     client: ClientInfo,
     authority: Option<Box<str>>,
     body: Box<[u8]>,
+    chunk: Option<bool>,
 }
 
 impl Drop for OwnedRequest {
@@ -339,7 +341,7 @@ impl DetachedRequest<HttpFamily> for OwnedRequest {
                 h2_websocket: false,
             },
             body: &self.body,
-            chunk: None,
+            chunk: self.chunk,
         });
     }
 }
@@ -767,7 +769,8 @@ impl Reply<HttpFamily> {
     /// or with [`complete`](crate::ReplyToken::complete) for the last part.
     /// The part must still come within `reply_timeout`. Under `Offload` an
     /// `Io` or `Cpu` service makes every part on the pool. While a streamed
-    /// request body is read, the calls for its pieces stay on the worker.
+    /// request body is read, a piece's call can defer the same way (see
+    /// [`BodyPolicy::Stream`](crate::BodyPolicy::Stream)).
     ///
     /// Cost: one call and one copy per part, nothing per byte held back.
     ///
@@ -1168,6 +1171,7 @@ impl Family for HttpFamily {
             client: request.head.client,
             authority: request.head.authority().map(Box::from),
             body: Box::from(request.body),
+            chunk: request.chunk,
         }))
     }
 

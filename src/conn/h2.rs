@@ -608,12 +608,8 @@ mod imp {
                     .service_error(&st.ex.env, "lane set after head");
             }
             if st.ex.reply.deferred {
-                if mid_body {
-                    drop_rest(link, id, self.wipe);
-                }
-                let Some(st) = link.streams.get_mut(&id) else {
-                    return;
-                };
+                // A piece's call may defer too (D-164): the body's next
+                // piece waits for the completion.
                 if called.outcome != Outcome::Deferred {
                     shared.observer.service_error(
                         &st.ex.env,
@@ -702,6 +698,7 @@ mod imp {
             let until = io.now() + self.limits().reply_timeout;
             if let Some(st) = link.streams.get_mut(&id) {
                 st.ex.parked = true;
+                st.ex.parked_at = io.now();
                 st.phase = Phase2::Parked { until, part };
             }
             self.count(io, Count::Deferred);
@@ -735,13 +732,6 @@ mod imp {
                 wipe,
                 streaming,
             );
-            // A streamed body stays on the worker: its pieces share the
-            // stream's state.
-            let job = if chunk.is_some() {
-                st.ex.reply.job.take()
-            } else {
-                None
-            };
             let listener = self
                 .tables
                 .listeners
@@ -758,7 +748,7 @@ mod imp {
                 h2_websocket: st.websocket,
             };
             let discard = matches!(st.policy, BodyPolicy::Discard { .. });
-            let called = match shared.family.h2_head(st.head.view(), &cx) {
+            match shared.family.h2_head(st.head.view(), &cx) {
                 Some(Ok((fhead, _))) => {
                     let body: &[u8] = if discard { &[] } else { &st.ex.body };
                     let request = match chunk {
@@ -773,11 +763,7 @@ mod imp {
                     ))
                 }
                 _ => None,
-            };
-            if job.is_some() {
-                st.ex.reply.job = job;
             }
-            called
         }
 
         /// Hands a streamed body's waiting bytes to the service, then its
@@ -899,12 +885,6 @@ mod imp {
                     RequestEnd::Refused(RefusalKind::Internal),
                 )),
                 Some(c) if c.panicked => Some(("the service panicked", RequestEnd::ServicePanic)),
-                // While a streamed body is read its pieces drive the calls:
-                // a part cannot wait for a token then.
-                Some(_) if st.ex.reply.deferred && chunk.is_some() => Some((
-                    "a streamed reply was deferred while its body was read",
-                    RequestEnd::Refused(RefusalKind::Internal),
-                )),
                 Some(c) if !st.ex.reply.deferred && c.outcome == Outcome::Deferred => Some((
                     "Deferred returned without reply.defer()",
                     RequestEnd::Refused(RefusalKind::Internal),
@@ -1602,12 +1582,30 @@ mod imp {
                 Some((parts, ending)) => {
                     let mut old = core::mem::replace(&mut st.ex.reply.parts, parts);
                     self.shared.family.clear_parts(&mut old, self.wipe);
+                    let outcome = ending.outcome();
+                    if st.body_open {
+                        // The client's time to send the body does not run
+                        // while the service holds a piece (D-164).
+                        st.ex.env.deadline += io.now().saturating_duration_since(st.ex.parked_at);
+                        let streams = self.shared.family.reply_stream(&st.ex.reply.parts);
+                        if outcome == Outcome::More && !part && !streams {
+                            // The piece was taken: the next is handed over
+                            // in the stream's turn, as after `More` from
+                            // `call`.
+                            st.phase = Phase2::Reading;
+                            return;
+                        }
+                        if outcome != Outcome::More {
+                            // Answered before the body ended.
+                            drop_rest(link, id, self.wipe);
+                        }
+                    }
                     // A later part goes out as one `call` made would; a
                     // first reply (or first part) with its head.
                     if part {
-                        self.h2_part(io, link, id, ending.outcome());
+                        self.h2_part(io, link, id, outcome);
                     } else {
-                        self.h2_respond(io, link, id, ending.outcome());
+                        self.h2_respond(io, link, id, outcome);
                     }
                 }
                 None if part => {

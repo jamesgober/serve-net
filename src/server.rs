@@ -732,9 +732,9 @@ where
             .drain_timeout(drain_deadline);
         let reactor = workers.resolved() == DriverKind::Reactor;
         // Every worker's completion queue holds at least MIN_COMPLETIONS
-        // posts: net-io 0.7's queue cannot hold one post safely in one slot
-        // (a second post before the first is taken overwrites it, and none
-        // is seen again), and its blocking default is one slot (D-115).
+        // posts: net-io before 0.8.12 could not hold one post safely in one
+        // slot (a second post before the first was taken broke the queue),
+        // and a blocking worker posts for more than one thing (D-115, D-166).
         let completions = if reactor {
             limits.max_deferred_per_worker
         } else {

@@ -154,6 +154,10 @@ fn serve(site: Site, ends: Ends) -> serve_net::Running {
 }
 
 fn serve_limited(site: Site, ends: Ends, limits: Limits) -> serve_net::Running {
+    serve_on(site, ends, limits, Workers::default())
+}
+
+fn serve_on(site: Site, ends: Ends, limits: Limits, workers: Workers) -> serve_net::Running {
     let acceptor = TlsServer::builder()
         .certificate(SITE_PEM, KeySource::Pem(SITE_KEY))
         .unwrap()
@@ -165,6 +169,7 @@ fn serve_limited(site: Site, ends: Ends, limits: Limits) -> serve_net::Running {
         .profile(Profile::new(ProfileId(0)).engine(EngineChoice::Http1OrH2ByAlpn))
         .tls(acceptor)
         .limits(limits)
+        .workers(workers)
         .observer(ends)
         .serve(site)
         .unwrap()
@@ -570,6 +575,44 @@ fn test_h2_deferred_streams_are_woken_by_their_own_completion() {
         );
         assert_eq!(c.answers[&id].status, Some(200));
         assert_eq!(String::from_utf8_lossy(&c.answers[&id].body), "late");
+    }
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+/// Two streams' replies deferred on one blocking worker and completed back
+/// to back, before the worker wakes, while the client sends nothing more:
+/// both arrive, round after round.
+#[test]
+fn test_h2_two_replies_completed_before_a_blocking_worker_wakes_both_arrive() {
+    let site = Site::default();
+    let server = serve_on(
+        site.clone(),
+        Ends::default(),
+        Limits::new(),
+        Workers::blocking(1),
+    );
+    for round in 0..20 {
+        let mut c = H2::connect(server.local_addr().unwrap());
+        c.request(1, "GET", "/defer", &[], true);
+        c.request(3, "GET", "/defer", &[], true);
+        for _ in 0..500 {
+            if site.tokens.lock().unwrap().len() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let tokens: Vec<ReplyToken> = site.tokens.lock().unwrap().drain(..).collect();
+        assert_eq!(tokens.len(), 2, "round {round}");
+        for t in tokens {
+            t.complete().unwrap();
+        }
+        assert!(
+            c.until(|c| c.finished(1) && c.finished(3)),
+            "round {round}: a reply waited for the client"
+        );
+        for id in [1, 3] {
+            assert_eq!(String::from_utf8_lossy(&c.answers[&id].body), "late");
+        }
     }
     let _ = server.drain(Duration::from_secs(2));
 }

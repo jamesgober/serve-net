@@ -148,8 +148,9 @@ impl<F: Family> JobBody for Job<F> {
 ///
 /// A streamed reply's parts go to the pool one at a time: a job that returns
 /// `Outcome::More` hands its part back, and the next part is another job once
-/// the client has taken it. The calls for a streamed request body's pieces
-/// stay on the worker.
+/// the client has taken it. A streamed request body's pieces go the same
+/// way: each is a job with its own copy of the piece, and the next is read
+/// once the job returns `More`.
 ///
 /// Cost: the hand-off and the completion are two thread wake-ups, about
 /// 16 us per request on Windows and about 80 us on Linux under WSL2, measured

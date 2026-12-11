@@ -44,6 +44,9 @@ pub(crate) struct Exchange<F: Family> {
     pub(crate) generation: u64,
     /// This exchange holds one of its worker's parked-request places.
     pub(crate) parked: bool,
+    /// When it last parked: a streamed body's request deadline does not
+    /// run while a piece waits for the service (D-164).
+    pub(crate) parked_at: Instant,
 }
 
 /// The facts of a new request that come from its connection and protocol.
@@ -185,6 +188,7 @@ impl<F: Family> Exchange<F> {
     }
 
     pub(crate) fn new(env: Envelope, parts: F::Parts) -> Self {
+        let parked_at = env.arrived;
         Self {
             env,
             request: None,
@@ -193,6 +197,7 @@ impl<F: Family> Exchange<F> {
             defer: None,
             generation: 0,
             parked: false,
+            parked_at,
         }
     }
 

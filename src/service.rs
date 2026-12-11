@@ -29,6 +29,16 @@ pub enum BodyPolicy {
     /// closes the connection (over HTTP/2, resets the stream with `NO_ERROR`
     /// once the reply is out; the connection goes on). The engine's body
     /// limit, the request deadline, and the minimum rate still apply.
+    ///
+    /// A piece can be taken on another thread: defer in its call
+    /// ([`Reply::defer`](crate::Reply::defer)), take the piece's bytes along,
+    /// and ask for the next with
+    /// [`ReplyToken::complete_part`](crate::ReplyToken::complete_part), or
+    /// answer with [`complete`](crate::ReplyToken::complete). No more of the
+    /// body is read while the token is out, the piece must be taken within
+    /// `reply_timeout`, and the request deadline does not run meanwhile.
+    /// Under `Offload` an `Io` or `Cpu` service takes every piece on the
+    /// pool.
     Stream,
 }
 

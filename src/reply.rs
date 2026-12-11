@@ -256,12 +256,13 @@ impl<F: Family> ReplyToken<F> {
         self.finish(Ending::Done)
     }
 
-    /// Hands over one part of a streamed reply and asks for the next, as
-    /// `Outcome::More` does from `call`: serve-net sends the part, with the
-    /// head if it has not left, and calls the service again once the client
-    /// has taken it. [`complete`](Self::complete) sends the last part.
-    /// A reply that is not streamed is answered with the 500 refusal, as
-    /// `More` from `call` is.
+    /// Goes on as `Outcome::More` does from `call`. For a streamed reply:
+    /// serve-net sends the part, with the head if it has not left, and
+    /// calls the service again once the client has taken it;
+    /// [`complete`](Self::complete) sends the last part. In the call for a
+    /// streamed request body's piece: the piece was taken, and the service
+    /// is called with the next one. Anywhere else the reply is answered
+    /// with the 500 refusal, as `More` from `call` is.
     ///
     /// # Errors
     ///
