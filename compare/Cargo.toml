@@ -10,6 +10,8 @@ publish = false
 
 [dependencies]
 serve-net = { path = ".." }
+# P-12's competitor: http-net's own blocking server (its `std` feature).
+http-net = "0.10"
 mio = { version = "1", features = ["net", "os-poll"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

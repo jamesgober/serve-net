@@ -304,9 +304,51 @@ Server CPU per flood connection, most of them refused, with the seats held: abou
 time and 60 us of system time on this machine. The system time is the kernel's connection set-up and
 tear-down and the hand-off to a thread; the canned 503 is a small part of the user time.
 
+## The blocking driver against http-net's blocking server (P-12)
+
+`compare blocking` (in `compare/`) runs serve-net's blocking driver and http-net 0.10's
+`blocking::Server` from one binary. Both answer `200` with an 11-byte `text/plain` body, keep
+connections alive without a request cap, and serve at most 64 connections at once. serve-net runs
+with every defence at its default except the per-source cap of 16 connections, lifted to 64 because
+every client here is 127.0.0.1. The server runs on 8 pinned CPUs and the generator on 16 others,
+Linux under WSL2. Each repeat starts a fresh server for serve-net, then http-net, then serve-net
+again, so the two serve-net runs give the A/A spread. Three repeats of 10 s after a 2 s warm-up;
+median (min to max).
+
+| Connections | Server | Requests/s | Requests per server CPU-second |
+|---|---|---|---|
+| 16 | serve-net | 187,211 (168,967 to 189,286) | 31,867 (29,154 to 32,237) |
+| 16 | http-net | 197,374 (196,837 to 198,585) | 36,006 (35,927 to 36,220) |
+| 16 | serve-net again | 188,861 (188,573 to 189,218) | 32,159 (32,132 to 32,231) |
+| 64 | serve-net | 464,685 (463,447 to 469,425) | 58,117 (58,006 to 58,710) |
+| 64 | http-net | 582,930 (580,719 to 584,344) | 72,979 (72,712 to 73,147) |
+| 64 | serve-net again | 464,359 (452,567 to 468,031) | 58,070 (56,608 to 58,544) |
+
+P-12 is not met. At 64 connections http-net answers 25.4% more requests a second and 25.6% more per
+CPU-second, against an A/A spread of 2.4%; at 16, 4.5% more a second and 12% more per CPU-second
+(the A/A spread was 3.6% to 4.4% in two other runs; one slow repeat widened it here).
+
+Per request at 64 connections, from the kernel's user and system counters over two 8 s runs:
+
+| Server | User | System | All |
+|---|---|---|---|
+| serve-net | 2.25 us | 15.2 us | 17.45 us |
+| serve-net on a net-io without the wait before an idle receive (measurement only) | 1.95 us | 13.2 us | 15.15 us |
+| http-net | 1.12 us | 12.87 us | 14.0 us |
+
+On Linux net-io's blocking driver waits in `poll` on the socket and its wake channel before every
+receive between exchanges, so a drain reaches the connection's thread. serve-net makes three system
+calls per request (`poll`, `recvfrom`, `sendmsg`) and http-net four cheaper ones (two `setsockopt`,
+`recvfrom`, `sendto`). Without the wait, in a scratch build of net-io, http-net leads by 10% at 64
+connections (A/A 1.3%) and 2.9% at 16: the wait is 2.3 us of the 3.45 us difference. serve-net
+cannot drop it alone, since its blocking workers need the wake channel for deferred replies and
+WebSocket pushes. The rest, about 0.8 us of user and 0.3 us of system time, is spread over
+serve-net, net-io, and libc with no line above 0.5% of the samples: per-connection state that is
+cold each time one of 64 threads gets one of 8 CPUs. P-12 is measured again on the next net-io
+release.
+
 ## Not measured yet
 
 | Target | Why | When |
 |---|---|---|
-| P-12: the blocking driver against http-net's blocking server | needs a load generator | with the competitor runs |
 | P-13, NFR-4: idle wake-ups | needs a wake-up counter from net-io | 0.7 soak |
