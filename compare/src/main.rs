@@ -16,6 +16,7 @@
 //! cargo run --release -- open 127.0.0.1:9000 20000 512 10       open loop: rate/s, connections, seconds
 //! cargo run --release -- reactor-overload [server cpus]        the reactor at 10x its in-flight cap
 //! cargo run --release -- reactor-admission [server cpus]       refusals under the in-flight cap's rate
+//! cargo run --release -- blocking [server cpus] [load threads]  P-12: the blocking driver against http-net
 //! ```
 //!
 //! On Linux, `table 0-15 8` pins each server to CPUs 0-15 with `taskset`;
@@ -30,6 +31,7 @@ use std::time::{Duration, Instant};
 use mio::net::TcpStream;
 use mio::{Events, Interest, Poll, Token};
 
+mod blocking;
 mod open;
 mod overload;
 
@@ -157,6 +159,13 @@ fn main() {
             let one = args.get(3).is_some_and(|a| a == "one");
             open::admission(args.get(1).map(String::as_str), load_threads, one);
         }
+        Some("blocking") => {
+            let load_threads = args
+                .get(2)
+                .and_then(|t| t.parse().ok())
+                .unwrap_or_else(threads);
+            blocking::run(args.get(1).map(String::as_str), load_threads);
+        }
         Some("overload-server") => {
             let addr = args[1].parse().expect("address");
             let headroom = args.get(2).and_then(|h| h.parse().ok()).unwrap_or(0);
@@ -189,9 +198,12 @@ fn cpu_count(list: &str) -> usize {
 }
 
 fn start(stack: &str, port: u16, cpus: Option<&str>) -> Child {
+    start_with(stack, port, cpus, &cpus.map_or(0, cpu_count).to_string())
+}
+
+fn start_with(stack: &str, port: u16, cpus: Option<&str>, workers: &str) -> Child {
     let exe = std::env::current_exe().expect("own path");
     let addr = format!("127.0.0.1:{port}");
-    let workers = cpus.map_or(0, cpu_count).to_string();
     let mut cmd = match cpus {
         Some(list) => {
             let mut c = Command::new("taskset");
@@ -201,7 +213,7 @@ fn start(stack: &str, port: u16, cpus: Option<&str>) -> Child {
         None => Command::new(&exe),
     };
     let child = cmd
-        .args(["server", stack, &addr, &workers])
+        .args(["server", stack, &addr, workers])
         .stdout(Stdio::null())
         .spawn()
         .expect("start a server");
@@ -497,6 +509,8 @@ fn server(stack: &str, addr: SocketAddr, workers: u16) {
         "serve-net" => serve_net_server(addr, workers),
         "hyper" => hyper_server(addr, workers),
         "soak" => soak_server(addr),
+        "serve-net-blocking" => blocking::serve_net(addr, workers),
+        "http-net-blocking" => blocking::http_net(addr, workers),
         other => panic!("unknown stack {other}"),
     }
 }
