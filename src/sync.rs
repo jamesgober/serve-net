@@ -3,10 +3,10 @@
 //! explore every interleaving.
 
 #[cfg(serve_net_loom)]
-pub(crate) use loom::sync::atomic::{AtomicU32, AtomicU64};
+pub(crate) use loom::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 #[cfg(serve_net_loom)]
 pub(crate) use loom::sync::{Mutex, MutexGuard};
 #[cfg(not(serve_net_loom))]
-pub(crate) use std::sync::atomic::{AtomicU32, AtomicU64};
+pub(crate) use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 #[cfg(not(serve_net_loom))]
 pub(crate) use std::sync::{Mutex, MutexGuard};

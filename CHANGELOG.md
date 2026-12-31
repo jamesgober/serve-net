@@ -11,6 +11,22 @@
 
 ## [Unreleased]
 
+---
+
+## [0.12.8] - 2026-12-31
+
+### Fixed
+- Pipelined requests with deferred replies use constant stack. A deferred
+  reply completed before `call` returns is taken in the worker's request
+  loop, so any number of pipelined requests, pieces of a streamed body, or
+  parts of a streamed reply that follow it on one connection are handled at
+  the same depth. Such replies now count against `max_pipelined_per_wake`
+  like any other.
+- Completing or dropping a `ReplyToken` inside the `call` that deferred no
+  longer queues a wake for the worker, which takes the reply when `call`
+  returns. `complete` there no longer returns `Busy` when many requests are
+  pipelined.
+
 ### Documented
 - `ReplyToken::is_cancelled`: an HTTP/1.1 client that closes its connection
   while its reply is deferred is noticed at the reply's deadline, not when it
@@ -1119,7 +1135,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.7...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.8...HEAD
+[0.12.8]: https://github.com/jamesgober/serve-net/compare/v0.12.7...v0.12.8
 [0.12.7]: https://github.com/jamesgober/serve-net/compare/v0.12.6...v0.12.7
 [0.12.6]: https://github.com/jamesgober/serve-net/compare/v0.12.5...v0.12.6
 [0.12.5]: https://github.com/jamesgober/serve-net/compare/v0.12.4...v0.12.5

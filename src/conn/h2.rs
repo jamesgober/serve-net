@@ -755,12 +755,16 @@ mod imp {
                         Some(last) => shared.family.request_chunk(fhead, body, last),
                         None => shared.family.request(fhead, body),
                     };
-                    Some(exchange::call(
-                        shared,
-                        &request,
-                        &st.ex.env,
-                        &mut st.ex.reply,
-                    ))
+                    // A completion inside the call is taken by `h2_park`
+                    // right after it, with no wake (D-174).
+                    if let Some(s) = &st.ex.defer {
+                        s.enter_call();
+                    }
+                    let called = exchange::call(shared, &request, &st.ex.env, &mut st.ex.reply);
+                    if let Some(s) = &st.ex.defer {
+                        s.leave_call(st.ex.reply.deferred);
+                    }
+                    Some(called)
                 }
                 _ => None,
             }

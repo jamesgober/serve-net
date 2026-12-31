@@ -856,7 +856,8 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         }
         if self.state == State::Streaming && self.out_sent >= self.out.len() && !self.body_open {
             // The client took the last part: the service makes the next.
-            return self.dispatch(io);
+            let step = self.dispatch(io);
+            return self.resume(io, step);
         }
         let step = self.flush(io);
         if step == Step::Read && matches!(self.state, State::AwaitHead | State::ReadBody) {
@@ -893,6 +894,26 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         if token != WAKE_REPLY || value != generation {
             return Step::Park { until };
         }
+        let step = self.take_reply(io, generation, until);
+        self.resume(io, step)
+    }
+
+    /// Input that waited inside the engine while the connection was busy is
+    /// taken now: a pipelined request after a reply, or the next piece of a
+    /// streamed body.
+    fn resume<I: Io>(&mut self, io: &mut I, step: Step) -> Step {
+        if step == Step::Read && matches!(self.state, State::AwaitHead | State::ReadBody) {
+            return self.process(io, &[]).1;
+        }
+        step
+    }
+
+    /// A parked reply's completion: the reply goes out, or the next piece of
+    /// the body is to be read. Returns `Step::Read` for input still waiting,
+    /// and never reads it itself: `dispatch` calls this when the token was
+    /// completed inside `call`, from `process`'s loop, so reading here would
+    /// add a stack frame per pipelined request or body piece (D-174).
+    fn take_reply<I: Io>(&mut self, io: &mut I, generation: u64, until: Instant) -> Step {
         let Some(slot) = self.ex.as_ref().and_then(|e| e.defer.clone()) else {
             return Step::Park { until };
         };
@@ -933,7 +954,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                     self.state = State::ReadBody;
                     io.set_phase(Phase::Receiving);
                     io.set_exchange_deadline(Some(ex!(self).env.deadline));
-                    return self.process(io, &[]).1;
+                    return Step::Read;
                 }
                 // Answered before the body ended: the rest is not read.
                 if outcome != Outcome::More && self.body_open {
@@ -955,17 +976,13 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 }
                 // A later part of a streamed reply goes out as one `call`
                 // made would; a first reply (or first part) with its head.
-                let step = if self.reply_stream {
+                if self.reply_stream {
                     self.state = State::Streaming;
                     self.send_part(io, outcome)
                 } else {
                     self.state = State::Writing;
                     self.respond(io, outcome)
-                };
-                if step == Step::Read && self.state == State::AwaitHead {
-                    return self.process(io, &[]).1;
                 }
-                step
             }
             Some(None) => {
                 if self.body_open {
@@ -1662,7 +1679,13 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                             Some(last) => shared.family.request_chunk(head, body, last),
                             None => shared.family.request(head, body),
                         };
+                        if let Some(s) = &ex.defer {
+                            s.enter_call();
+                        }
                         let called = exchange::call(shared, &request, &ex.env, &mut ex.reply);
+                        if let Some(s) = &ex.defer {
+                            s.leave_call(ex.reply.deferred);
+                        }
                         panicked = called.panicked;
                         Some(called.outcome)
                     }
@@ -1760,9 +1783,11 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             };
             io.set_exchange_deadline(None);
             // A completion that arrived while `call` ran is picked up at once.
+            // Its step goes back to the caller, whose loop takes the input
+            // behind it (D-174).
             if self.slot_has_result() {
                 let generation = ex!(self).generation;
-                return self.on_wake(io, WAKE_REPLY, generation);
+                return self.take_reply(io, generation, until);
             }
             return Step::Park { until };
         }
