@@ -452,7 +452,10 @@ fn test_a_drain_in_the_middle_leaves_a_whole_prefix() {
 
 #[test]
 fn test_many_connections_many_completers_lose_nothing() {
-    for w in [Workers::reactor(2), Workers::blocking(16)] {
+    // The blocking pool's soft cap is three quarters of it, and a client's
+    // previous connection may still hold its seat when the next one opens:
+    // 32 threads leave room for 12 clients without a busy refusal.
+    for w in [Workers::reactor(2), Workers::blocking(32)] {
         let (server, addr) = serve(Mix::new(), w);
         let threads: Vec<_> = (0..12)
             .map(|c| {
