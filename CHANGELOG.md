@@ -26,6 +26,12 @@
   longer queues a wake for the worker, which takes the reply when `call`
   returns. `complete` there no longer returns `Busy` when many requests are
   pipelined.
+- An HTTP/1.1 reply completed on another thread is taken when a wake for
+  the connection arrives, even when an earlier request's completion posted
+  its wake late and replaced the newer one. The reply used to wait until
+  `reply_timeout` and end as a 503.
+- A request pipelined behind a sized streamed reply whose last part is
+  empty is served at once. It used to wait until the client sent more.
 
 ### Documented
 - `ReplyToken::is_cancelled`: an HTTP/1.1 client that closes its connection

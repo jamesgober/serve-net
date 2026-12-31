@@ -26,6 +26,16 @@ const SITE_PEM: &[u8] = include_bytes!("data/site.pem");
 const SITE_KEY: &[u8] = include_bytes!("data/site.key");
 const CA_PEM: &[u8] = include_bytes!("data/ca.pem");
 
+/// The stack addresses `/inline` and `/parts-inline` saw, per worker
+/// thread.
+static SEEN: Mutex<Vec<(std::thread::ThreadId, usize)>> = Mutex::new(Vec::new());
+
+fn depth_mark() {
+    let here = 0u8;
+    let at = std::hint::black_box(&raw const here) as usize;
+    SEEN.lock().unwrap().push((std::thread::current().id(), at));
+}
+
 /// Counts how connections ended.
 #[derive(Clone, Default)]
 struct Ends(Arc<Mutex<Vec<EndReason>>>);
@@ -78,6 +88,7 @@ impl HttpService for Site {
                 Outcome::Deferred
             }
             "/inline" => {
+                depth_mark();
                 let mut token = reply.defer();
                 token
                     .reply()
@@ -124,6 +135,7 @@ fn parts(kept: &Mutex<Vec<ReplyToken>>, path: &str, reply: &mut HttpReply) -> Ou
         return Outcome::Deferred;
     }
     if path == "/parts-inline" {
+        depth_mark();
         // Completed inside `call`.
         token
             .reply()
@@ -730,6 +742,18 @@ fn test_h2_replies_completed_inside_call_all_arrive() {
         assert!(a.ended && a.reset.is_none(), "stream {id} was cut");
         assert!(a.body == digits(PARTS), "stream {id}'s parts arrived wrong");
     }
+    let seen = SEEN.lock().unwrap();
+    let span = seen
+        .iter()
+        .flat_map(|a| {
+            seen.iter()
+                .filter(|b| b.0 == a.0)
+                .map(|b| a.1.abs_diff(b.1))
+        })
+        .max()
+        .unwrap();
+    println!("h2 stack span {span}");
+    assert!(span < 16 * 1024, "stack span {span}");
     let _ = server.drain(Duration::from_secs(2));
 }
 
@@ -1149,5 +1173,27 @@ fn test_h2_offloaded_stream_parts_are_made_on_the_pool() {
     assert!(c.until(|c| c.finished(3)));
     assert!(c.answers[&3].reset.is_none());
     assert_eq!(String::from_utf8_lossy(&c.answers[&3].body), want);
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+/// A blocking worker's completion queue is small, so replies completed
+/// inside `call` must queue no wake there either.
+#[test]
+fn test_h2_many_inline_replies_on_a_blocking_worker_fill_no_queue() {
+    let server = serve_on(
+        Site::default(),
+        Ends::default(),
+        Limits::new(),
+        Workers::blocking(1),
+    );
+    let mut c = H2::connect(server.local_addr().unwrap());
+    let ids: Vec<u32> = (0..40).map(|i| 1 + 2 * i).collect();
+    let mut wire = Vec::new();
+    for &id in &ids {
+        c.request_into(&mut wire, id, "GET", "/inline", &[], true);
+    }
+    c.send(&wire);
+    assert!(c.until(|c| ids.iter().all(|&id| c.finished(id))));
+    assert!(ids.iter().all(|id| c.answers[id].status == Some(200)));
     let _ = server.drain(Duration::from_secs(2));
 }

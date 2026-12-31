@@ -891,7 +891,13 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         let State::Parked { generation, until } = self.state else {
             return self.current_step();
         };
-        if token != WAKE_REPLY || value != generation {
+        // The wake's value is not compared: net-io keeps one pending post per
+        // connection while it writes, and a later post replaces an earlier
+        // one, so the wake delivered may carry an older generation than the
+        // reply waiting in the slot. `take_reply` checks the slot's
+        // generation itself (D-174).
+        let _ = value;
+        if token != WAKE_REPLY {
             return Step::Park { until };
         }
         let step = self.take_reply(io, generation, until);
@@ -911,8 +917,8 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     /// A parked reply's completion: the reply goes out, or the next piece of
     /// the body is to be read. Returns `Step::Read` for input still waiting,
     /// and never reads it itself: `dispatch` calls this when the token was
-    /// completed inside `call`, from `process`'s loop, so reading here would
-    /// add a stack frame per pipelined request or body piece (D-174).
+    /// completed inside `call`, from `process`'s loop, and that loop takes the
+    /// input, at the same depth however much follows (D-174).
     fn take_reply<I: Io>(&mut self, io: &mut I, generation: u64, until: Instant) -> Step {
         let Some(slot) = self.ex.as_ref().and_then(|e| e.defer.clone()) else {
             return Step::Park { until };
