@@ -222,6 +222,50 @@ fn test_pipelining_fair_per_wake() {
     assert_eq!(replies(&io.written).len(), 5);
 }
 
+/// Defers every request and completes it inside `call`.
+struct AtOnce;
+
+impl HttpService for AtOnce {
+    fn call(&self, req: &HttpRequest<'_>, _e: &Envelope, reply: &mut HttpReply) -> Outcome {
+        let mut token = reply.defer();
+        token.reply().text(200, req.path());
+        token.complete().map_err(|_| ()).unwrap();
+        Outcome::Deferred
+    }
+}
+
+#[test]
+fn test_replies_completed_inside_call_are_fair_and_post_no_wake() {
+    // D-174: a reply completed inside `call` goes back to `process`'s loop,
+    // which counts it against `max_pipelined_per_wake` like any reply (each
+    // nested `process` used to start its own count), and no wake is queued.
+    let profile =
+        Profile::new(ProfileId(0)).limits(crate::config::Limits::new().max_pipelined_per_wake(2));
+    let (mut c, mut io) = conn(AtOnce, profile);
+    c.on_open(&mut io, false);
+    let input: Vec<u8> = (1..=5)
+        .flat_map(|i| format!("GET /{i} HTTP/1.1\r\nHost: x\r\n\r\n").into_bytes())
+        .collect();
+    let (n, mut step) = c.on_data(&mut io, &input);
+    assert_eq!(n, input.len());
+    let mut yields = 0;
+    while step == Step::Write {
+        yields += 1;
+        assert!(yields < 20);
+        step = c.on_writable(&mut io);
+    }
+    assert_eq!(step, Step::Read);
+    assert_eq!(yields, 2, "five requests, two per wake: two yields");
+    let bodies: Vec<Vec<u8>> = replies(&io.written).into_iter().map(|r| r.body).collect();
+    let want: Vec<Vec<u8>> = (1..=5).map(|i| format!("/{i}").into_bytes()).collect();
+    assert_eq!(bodies, want);
+    assert_eq!(
+        io.take_wake(),
+        None,
+        "a completion inside call queued a wake"
+    );
+}
+
 #[test]
 fn test_head_trickle_one_byte_per_second_closed_at_deadline() {
     // T-1: input never extends the head deadline.
@@ -1016,4 +1060,188 @@ fn test_t40_one_deadline_per_connection_however_many_requests() {
     let per_request = (io.deadline_sets - base) / 1_000;
     assert!(per_request <= 4, "{per_request} deadline sets per request");
     assert!(io.deadline.is_some(), "one deadline, armed");
+}
+
+/// Keeps each token for the test to complete.
+struct Keep(Arc<Mutex<Vec<ReplyToken>>>);
+
+impl HttpService for Keep {
+    fn call(&self, req: &HttpRequest<'_>, _e: &Envelope, reply: &mut HttpReply) -> Outcome {
+        let mut token = reply.defer();
+        token.reply().text(200, req.path());
+        self.0.lock().unwrap().push(token);
+        Outcome::Deferred
+    }
+}
+
+/// `SimIo`, completing the first kept token at the moment the machine parks:
+/// after `call` returned (so the completion posts a wake) and before the
+/// machine looks at the slot (so it also finds the reply there).
+struct AtPark<'a>(&'a mut SimIo, Arc<Mutex<Vec<ReplyToken>>>, bool);
+
+impl Io for AtPark<'_> {
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
+    fn set_exchange_deadline(&mut self, at: Option<Instant>) {
+        if at.is_none() && self.2 && !self.1.lock().unwrap().is_empty() {
+            self.2 = false;
+            let token = self.1.lock().unwrap().remove(0);
+            assert!(token.complete().is_ok());
+        }
+        self.0.set_exchange_deadline(at);
+    }
+    fn bound_write(&mut self, at: Instant) {
+        self.0.bound_write(at);
+    }
+    fn set_phase(&mut self, p: Phase) {
+        self.0.set_phase(p);
+    }
+    fn set_idle_timeout(&mut self, t: Option<Duration>) {
+        self.0.set_idle_timeout(t);
+    }
+    fn begin_reply(&mut self) {}
+    fn push(&mut self, b: &[u8]) -> usize {
+        self.0.push(b)
+    }
+    fn draining(&self) -> bool {
+        false
+    }
+    fn pressure(&self) -> f32 {
+        0.0
+    }
+    fn worker(&self) -> WorkerId {
+        self.0.worker()
+    }
+    fn waker(&self) -> Arc<dyn Waker> {
+        self.0.waker()
+    }
+}
+
+#[test]
+fn test_a_stale_wake_that_replaced_the_real_one_still_delivers_the_reply() {
+    // net-io's reactor keeps one pending post per connection while it writes,
+    // and a later post replaces it (`Reactor::posted`). Request 1's wake,
+    // posted late by a slow thread, can so replace request 2's.
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let (mut c, mut sim) = conn(Keep(Arc::clone(&kept)), Profile::new(ProfileId(0)));
+    c.on_open(&mut sim, false);
+    let two = b"GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n";
+    let step = {
+        let mut io = AtPark(&mut sim, Arc::clone(&kept), true);
+        c.on_data(&mut io, two).1
+    };
+    assert!(matches!(step, Step::Park { .. }), "request 2 waits");
+    assert_eq!(replies(&sim.written).len(), 1);
+    let stale = sim.take_wake().expect("request 1 posted a wake");
+    let token = kept.lock().unwrap().remove(0);
+    assert!(token.complete().is_ok());
+    let real = sim.take_wake().expect("request 2 posted a wake");
+    assert_ne!(stale, real);
+    // Only the stale one is delivered.
+    let _ = c.on_wake(&mut sim, stale.0, stale.1);
+    assert_eq!(
+        replies(&sim.written).len(),
+        2,
+        "request 2's reply is stranded"
+    );
+}
+
+/// Takes each piece through a token completed inside `call`.
+struct PieceCount(Arc<AtomicU32>);
+
+impl HttpService for PieceCount {
+    fn head(&self, _h: &HttpHead<'_>, _e: &mut Envelope) -> HeadAction {
+        HeadAction::ProceedWith(BodyPolicy::Stream)
+    }
+    fn call(&self, req: &HttpRequest<'_>, _e: &Envelope, reply: &mut HttpReply) -> Outcome {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let last = matches!(req.body(), crate::HttpBody::Chunk { last: true, .. });
+        let token = reply.defer();
+        let _ = if last {
+            token.complete()
+        } else {
+            token.complete_part()
+        };
+        Outcome::Deferred
+    }
+}
+
+#[test]
+fn test_pieces_per_callback_are_bounded_by_the_input() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let (mut c, mut io) = conn(PieceCount(Arc::clone(&calls)), Profile::new(ProfileId(0)));
+    c.on_open(&mut io, false);
+    let _ = c.on_data(
+        &mut io,
+        b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n",
+    );
+    for size in [16 * 1024usize, 64 * 1024] {
+        calls.store(0, Ordering::Relaxed);
+        let input: Vec<u8> = b"1\r\nx\r\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take(size / 6 * 6)
+            .collect();
+        let (n, step) = c.on_data(&mut io, &input);
+        println!(
+            "{size} bytes: {n} taken, {} calls, {step:?}",
+            calls.load(Ordering::Relaxed)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed) as usize, size / 6);
+    }
+}
+
+#[test]
+fn test_a_capped_connection_whose_peer_half_closed_answers_all() {
+    let profile =
+        Profile::new(ProfileId(0)).limits(crate::config::Limits::new().max_pipelined_per_wake(2));
+    let (mut c, mut io) = conn(AtOnce, profile);
+    c.on_open(&mut io, false);
+    let input: Vec<u8> = GET.iter().copied().cycle().take(GET.len() * 7).collect();
+    assert_eq!(c.on_data(&mut io, &input).1, Step::Write);
+    let mut step = c.on_peer_closed(&mut io);
+    for _ in 0..20 {
+        if step != Step::Write {
+            break;
+        }
+        step = c.on_writable(&mut io);
+    }
+    assert_eq!(step, Step::Close);
+    assert_eq!(replies(&io.written).len(), 7);
+}
+
+#[test]
+fn test_a_token_kept_past_its_deadline_reaches_no_later_request() {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let (mut c, mut io) = conn(Keep(Arc::clone(&kept)), Profile::new(ProfileId(0)));
+    c.on_open(&mut io, false);
+    let _ = c.on_data(&mut io, GET);
+    assert_eq!(c.on_timeout(&mut io, Timeout::Park), Step::Close);
+    let token = kept.lock().unwrap().remove(0);
+    assert!(token.is_cancelled());
+    assert!(token.complete().is_err());
+    assert_eq!(io.take_wake(), None);
+    let r = replies(&io.written);
+    assert_eq!((r.len(), r[0].status), (1, 503));
+}
+
+/// Defers and drops the token inside `call`.
+struct DropInside;
+
+impl HttpService for DropInside {
+    fn call(&self, _r: &HttpRequest<'_>, _e: &Envelope, reply: &mut HttpReply) -> Outcome {
+        drop(reply.defer());
+        Outcome::Deferred
+    }
+}
+
+#[test]
+fn test_a_token_dropped_inside_call_posts_no_wake() {
+    let (mut c, mut io) = conn(DropInside, Profile::new(ProfileId(0)));
+    c.on_open(&mut io, false);
+    assert_eq!(c.on_data(&mut io, GET).1, Step::Close);
+    assert_eq!(replies(&io.written)[0].status, 500);
+    assert_eq!(io.take_wake(), None);
 }

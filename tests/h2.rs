@@ -26,6 +26,16 @@ const SITE_PEM: &[u8] = include_bytes!("data/site.pem");
 const SITE_KEY: &[u8] = include_bytes!("data/site.key");
 const CA_PEM: &[u8] = include_bytes!("data/ca.pem");
 
+/// The stack addresses `/inline` and `/parts-inline` saw, per worker
+/// thread.
+static SEEN: Mutex<Vec<(std::thread::ThreadId, usize)>> = Mutex::new(Vec::new());
+
+fn depth_mark() {
+    let here = 0u8;
+    let at = std::hint::black_box(&raw const here) as usize;
+    SEEN.lock().unwrap().push((std::thread::current().id(), at));
+}
+
 /// Counts how connections ended.
 #[derive(Clone, Default)]
 struct Ends(Arc<Mutex<Vec<EndReason>>>);
@@ -77,7 +87,18 @@ impl HttpService for Site {
                 self.tokens.lock().unwrap().push(token);
                 Outcome::Deferred
             }
-            "/parts" | "/parts-drop" | "/parts-never" => parts(&self.tokens, req.path(), reply),
+            "/inline" => {
+                depth_mark();
+                let mut token = reply.defer();
+                token
+                    .reply()
+                    .text(200, &format!("inline {}", env.seq().get()));
+                token.complete().unwrap();
+                Outcome::Deferred
+            }
+            "/parts" | "/parts-drop" | "/parts-never" | "/parts-inline" => {
+                parts(&self.tokens, req.path(), reply)
+            }
             path => {
                 let https = req.client().scheme() == Scheme::Https;
                 reply.text(
@@ -111,6 +132,21 @@ fn parts(kept: &Mutex<Vec<ReplyToken>>, path: &str, reply: &mut HttpReply) -> Ou
     let mut token = reply.defer();
     if part == 2 && path == "/parts-never" {
         kept.lock().unwrap().push(token);
+        return Outcome::Deferred;
+    }
+    if path == "/parts-inline" {
+        depth_mark();
+        // Completed inside `call`.
+        token
+            .reply()
+            .stream_sized(total)
+            .send(&[b'0' + part as u8; PART]);
+        let done = if part + 1 == PARTS {
+            token.complete()
+        } else {
+            token.complete_part()
+        };
+        done.unwrap();
         return Outcome::Deferred;
     }
     let drop_it = part == 2 && path == "/parts-drop";
@@ -670,6 +706,57 @@ fn test_h2_stream_reply_parts_completed_at_once_all_arrive() {
     let _ = server.drain(Duration::from_secs(2));
 }
 
+/// Thousands of streams on one connection whose replies, and a streamed
+/// reply's parts, are completed inside `call`: every one arrives (D-174).
+#[test]
+fn test_h2_replies_completed_inside_call_all_arrive() {
+    let site = Site::default();
+    let server = serve(site.clone(), Ends::default());
+    let mut c = H2::connect(server.local_addr().unwrap());
+    let mut next = 1u32;
+    for _ in 0..50 {
+        let ids: Vec<u32> = (0..40).map(|i| next + 2 * i).collect();
+        next += 80;
+        let mut wire = Vec::new();
+        for &id in &ids {
+            c.request_into(&mut wire, id, "GET", "/inline", &[], true);
+        }
+        c.send(&wire);
+        assert!(c.until(|c| ids.iter().all(|&id| c.finished(id))));
+        for id in &ids {
+            let a = &c.answers[id];
+            assert_eq!(a.status, Some(200), "{id}");
+            assert_eq!(String::from_utf8_lossy(&a.body), format!("inline {id}"));
+        }
+    }
+    // The streamed replies on a connection of their own: the client never
+    // opens the connection window, and the replies above used part of it.
+    let mut c = H2::connect(server.local_addr().unwrap());
+    let ids: Vec<u32> = (0..12).map(|i| 1 + 2 * i).collect();
+    for &id in &ids {
+        c.request(id, "GET", "/parts-inline", &[], true);
+    }
+    assert!(c.until(|c| ids.iter().all(|&id| c.finished(id))));
+    for id in &ids {
+        let a = &c.answers[id];
+        assert!(a.ended && a.reset.is_none(), "stream {id} was cut");
+        assert!(a.body == digits(PARTS), "stream {id}'s parts arrived wrong");
+    }
+    let seen = SEEN.lock().unwrap();
+    let span = seen
+        .iter()
+        .flat_map(|a| {
+            seen.iter()
+                .filter(|b| b.0 == a.0)
+                .map(|b| a.1.abs_diff(b.1))
+        })
+        .max()
+        .unwrap();
+    println!("h2 stack span {span}");
+    assert!(span < 16 * 1024, "stack span {span}");
+    let _ = server.drain(Duration::from_secs(2));
+}
+
 /// A part that misses `reply_timeout` after the head left resets its stream
 /// with `CANCEL`; the connection goes on.
 #[test]
@@ -1086,5 +1173,27 @@ fn test_h2_offloaded_stream_parts_are_made_on_the_pool() {
     assert!(c.until(|c| c.finished(3)));
     assert!(c.answers[&3].reset.is_none());
     assert_eq!(String::from_utf8_lossy(&c.answers[&3].body), want);
+    let _ = server.drain(Duration::from_secs(2));
+}
+
+/// A blocking worker's completion queue is small, so replies completed
+/// inside `call` must queue no wake there either.
+#[test]
+fn test_h2_many_inline_replies_on_a_blocking_worker_fill_no_queue() {
+    let server = serve_on(
+        Site::default(),
+        Ends::default(),
+        Limits::new(),
+        Workers::blocking(1),
+    );
+    let mut c = H2::connect(server.local_addr().unwrap());
+    let ids: Vec<u32> = (0..40).map(|i| 1 + 2 * i).collect();
+    let mut wire = Vec::new();
+    for &id in &ids {
+        c.request_into(&mut wire, id, "GET", "/inline", &[], true);
+    }
+    c.send(&wire);
+    assert!(c.until(|c| ids.iter().all(|&id| c.finished(id))));
+    assert!(ids.iter().all(|id| c.answers[id].status == Some(200)));
     let _ = server.drain(Duration::from_secs(2));
 }

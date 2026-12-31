@@ -64,7 +64,7 @@ serve-net starts no threads of its own. net-io's driver runs every session:
 - **Reactor** (the default where net-io has one): one worker per core, each owning its connections from accept to close. A connection's session is only ever called on its worker, so per-worker state (admission counters, stats, snapshot readers) is written with plain relaxed loads and stores, never a contended atomic.
 - **Blocking pool**: one thread per open connection. The pool size bounds connections, which is why the soft cap sits under the pool and keep-alive shortens under pressure (PLAN section 8.10).
 
-Work that leaves the worker goes through two seams only: a `ReplyToken` completed from any thread (it posts a wake through net-io's per-worker completer), and `Offload`, which runs the service on a bounded pool the owner provides. Both come back to the owning worker before any byte is written.
+Work that leaves the worker goes through two seams only: a `ReplyToken` completed from any thread (it posts a wake through net-io's per-worker completer; inside the `call` that deferred it posts nothing, and the worker takes the reply when the call returns), and `Offload`, which runs the service on a bounded pool the owner provides. Both come back to the owning worker before any byte is written.
 
 ## One request
 

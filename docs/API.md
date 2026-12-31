@@ -1,7 +1,7 @@
 # serve-net - API Reference
 
 > Reference for every public item in `serve-net`, with signatures, behaviour, errors, costs, and examples.
-> **Current release: `0.12.7`.** This document is the contract for `0.3.0` to `1.0.0`. Each item carries the version that ships it; an item marked with a later version than the current release is specified here and not yet in the crate. Names and signatures do not change after `0.2.0` without a decision-log entry in [`../dev/PLAN.md`](../dev/PLAN.md).
+> **Current release: `0.12.8`.** This document is the contract for `0.3.0` to `1.0.0`. Each item carries the version that ships it; an item marked with a later version than the current release is specified here and not yet in the crate. Names and signatures do not change after `0.2.0` without a decision-log entry in [`../dev/PLAN.md`](../dev/PLAN.md).
 
 <sub>Copyright &copy; 2026 <strong>James Gober</strong>.</sub>
 
@@ -1570,7 +1570,7 @@ pub enum CompleteError<F: Family = HttpFamily> {
 }
 ```
 
-A reply finished on another thread (a database call, a password hash, a call to another service). `reply.defer()` moves the reply into a token; the service sends the token to whatever does the work and returns `Outcome::Deferred`; the other thread fills `token.reply()` and calls `complete()`. Meanwhile the connection is parked: no further requests are parsed, the deadline still runs (`reply_timeout`), and the worker serves its other connections. `complete` posts to the owning worker through net-io's completion queue and wakes it. The token is `Send`; `complete` consumes it, so completing twice cannot compile. The default type parameter exists with feature `http1`.
+A reply finished on another thread (a database call, a password hash, a call to another service). `reply.defer()` moves the reply into a token; the service sends the token to whatever does the work and returns `Outcome::Deferred`; the other thread fills `token.reply()` and calls `complete()`. Meanwhile the connection is parked: no further requests are parsed, the deadline still runs (`reply_timeout`), and the worker serves its other connections. From another thread, `complete` posts to the owning worker through net-io's completion queue and wakes it; inside the `call` that deferred it posts nothing, and the worker takes the reply when `call` returns. The token is `Send`; `complete` consumes it, so completing twice cannot compile. The default type parameter exists with feature `http1`.
 
 A streamed reply defers part by part (0.12.4): in the call for a part, `reply.defer()` moves the reply and its stream into a token, the other thread adds the part (`token.reply().stream()` or `stream_sized`, as in `call`), and `complete_part()` hands it over and asks for the next, as `Outcome::More` does; `complete()` hands over the last part. The first call may defer too, and its token's first part carries the head. Each part has its own `reply_timeout`, counts once against `max_deferred_per_worker`, and passes `BeforeReply` and the connection gate. Once the head has left no refusal can follow it: a part that comes too late, a dropped token, or a full cap closes an HTTP/1.1 connection abortively and resets an HTTP/2 stream (`CANCEL`, or `INTERNAL_ERROR` for a dropped token), so a cut body never looks complete. `complete_part` on a reply that is not streamed is the 500 refusal, except in the call for a streamed request body's piece, where it asks for the next piece (0.12.5, see `BodyPolicy::Stream`).
 

@@ -77,6 +77,47 @@ fn loom_complete_races_cancel() {
     });
 }
 
+/// Counts the wakes posted.
+struct Counting(loom::sync::atomic::AtomicU32);
+
+impl Waker for Counting {
+    fn post(&self, _c: ConnectionId, _t: u32, _v: u64) -> Result<(), PostFail> {
+        self.0.fetch_add(1, loom::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn loom_complete_during_call_is_never_lost() {
+    // A completion on another thread while the worker leaves the call that
+    // deferred: either the worker finds it when it looks at the slot after
+    // the call, or the completion posts a wake. Never neither (D-174).
+    loom::model(|| {
+        let id = ConnectionId::new(1).unwrap();
+        let waker = Arc::new(Counting(loom::sync::atomic::AtomicU32::new(0)));
+        let slot = Arc::new(DeferSlot::<<HttpFamily as Family>::Parts>::new(
+            Arc::clone(&waker) as Arc<dyn Waker>,
+            id,
+        ));
+        slot.enter_call();
+        let mut reply = HttpReply::new(Default::default());
+        reply.link = Some(Link {
+            slot: Arc::clone(&slot),
+            generation: 7,
+        });
+        let mut token = reply.defer();
+        let completer = thread::spawn(move || {
+            token.reply().text(200, "x");
+            assert!(token.complete().is_ok());
+        });
+        slot.leave_call(true);
+        let seen = matches!(&*slot.lock(), SlotState::Completed(7, ..));
+        completer.join().unwrap();
+        let woken = waker.0.load(loom::sync::atomic::Ordering::SeqCst) > 0;
+        assert!(seen || woken, "a completion neither seen nor woken");
+    });
+}
+
 #[test]
 fn loom_drop_without_complete_marks_dropped() {
     loom::model(|| {

@@ -15,7 +15,8 @@ yanked from crates.io once a fixed release exists.
 
 | Version | Supported |
 |---|---|
-| 0.6.2 and later | yes |
+| 0.12.8 and later | yes |
+| 0.6.2 to 0.12.7 | no |
 | 0.3.0 to 0.6.1 | no, yanked: [GHSA-7vvv-g6cw-p8gj](https://github.com/jamesgober/serve-net/security/advisories/GHSA-7vvv-g6cw-p8gj) |
 
 ## How serve-net is built to be secure

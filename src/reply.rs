@@ -6,9 +6,10 @@
 //! later deferral) and wakes the worker that owns the connection.
 
 use core::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
-use crate::sync::Mutex;
+use crate::sync::{AtomicBool, Mutex};
 
 use crate::engine::Family;
 use crate::hooks::JobService;
@@ -84,6 +85,11 @@ pub(crate) struct DeferSlot<P> {
     pub(crate) connection: ConnectionId,
     /// Set when the connection's profile wipes buffers.
     pub(crate) wiper: Option<Arc<dyn WipeParts<P>>>,
+    /// The connection's worker is inside the service call that deferred.
+    /// A completion or drop seen while it is set is not posted: the worker
+    /// looks at the slot when the call returns (D-174). Read and cleared
+    /// only with `state` locked.
+    in_call: AtomicBool,
 }
 
 impl<P> DeferSlot<P> {
@@ -93,7 +99,33 @@ impl<P> DeferSlot<P> {
             waker,
             connection,
             wiper: None,
+            in_call: AtomicBool::new(false),
         }
+    }
+
+    /// The worker enters the service call. No token of the coming
+    /// generation exists yet, so nobody reads the flag concurrently.
+    pub(crate) fn enter_call(&self) {
+        self.in_call.store(true, Ordering::Relaxed);
+    }
+
+    /// The worker left the service call; from here on a completion wakes it.
+    /// When the call deferred, a completer may be reading the flag: it is
+    /// cleared with `state` locked, and the worker looks at the slot after.
+    /// When it did not, no token of this generation exists and a plain
+    /// store is enough.
+    pub(crate) fn leave_call(&self, deferred: bool) {
+        if deferred {
+            let _state = self.lock();
+            self.in_call.store(false, Ordering::Relaxed);
+        } else {
+            self.in_call.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a completion made now needs a wake. Call with `state` locked.
+    fn needs_wake(&self) -> bool {
+        !self.in_call.load(Ordering::Relaxed)
     }
 
     /// Tokens of this slot zero their reply data when dropped unsent.
@@ -315,6 +347,11 @@ impl<F: Family> ReplyToken<F> {
                 return Err(CompleteError::Expired(self));
             }
             *state = SlotState::Completed(inner.generation, parts, ending);
+            if !inner.slot.needs_wake() {
+                // Completed inside the call that deferred: the worker takes
+                // it when the call returns, with no wake to queue (D-174).
+                return Ok(());
+            }
         }
         match inner
             .slot
@@ -364,6 +401,9 @@ impl<F: Family> Drop for ReplyToken<F> {
             let mut state = inner.slot.lock();
             if matches!(*state, SlotState::Waiting(g) if g == inner.generation) {
                 *state = SlotState::Dropped(inner.generation);
+                if !inner.slot.needs_wake() {
+                    return;
+                }
                 drop(state);
                 // Wake the worker so the connection is answered at once; when
                 // the queue is full the reply deadline answers it instead.
