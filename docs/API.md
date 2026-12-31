@@ -1559,7 +1559,7 @@ impl<F: Family> ReplyToken<F> {
     pub fn reply(&mut self) -> &mut Reply<F>;
     pub fn complete(self) -> Result<(), CompleteError<F>>;
     pub fn complete_part(self) -> Result<(), CompleteError<F>>;   // a streamed reply's part, or a streamed body's piece taken; the service is called for the next (0.12.4, 0.12.5)
-    pub fn is_cancelled(&self) -> bool;      // the deadline passed, the peer left, or the server is stopping
+    pub fn is_cancelled(&self) -> bool;      // the deadline passed, the peer left, or the server is stopping (an HTTP/1.1 peer that leaves while deferred: noticed at the deadline, D-173)
 }
 impl<F: Family> Drop for ReplyToken<F>;      // dropped without complete: the connection closes with the 500 refusal
 

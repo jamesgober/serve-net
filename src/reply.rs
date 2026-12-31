@@ -236,6 +236,12 @@ impl<F: Family> ReplyToken<F> {
 
     /// Whether nobody waits for the reply any more: the deadline passed, the
     /// peer left, or the server is stopping.
+    ///
+    /// An HTTP/1.1 client that closes its connection while its reply is
+    /// deferred is noticed at the reply's deadline, not when it leaves: net-io
+    /// 0.8 does not watch a waiting connection's socket on either driver. A
+    /// client that closes only its sending side after the request still gets
+    /// its reply.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         match &self.inner {
