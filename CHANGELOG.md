@@ -11,6 +11,13 @@
 
 ## [Unreleased]
 
+### Documented
+- `ReplyToken::is_cancelled`: an HTTP/1.1 client that closes its connection
+  while its reply is deferred is noticed at the reply's deadline, not when it
+  leaves: the transport does not yet watch a waiting connection's socket on
+  either driver. A client that closes only its sending side after the request
+  gets its reply, as before.
+
 ---
 
 ## [0.12.7] - 2026-12-11
