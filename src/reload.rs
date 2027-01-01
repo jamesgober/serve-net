@@ -375,6 +375,9 @@ impl Reloader {
             dedicated,
         });
         self.rt.global.set_limit(Some(shared));
+        self.rt
+            .closing
+            .set_limit(Some(crate::conn::closing_allowance(soft, hard)));
 
         // Open the new doors, then close and drain what left.
         let opened = server.open_door();

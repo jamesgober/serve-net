@@ -18,6 +18,15 @@
   one turn the connection gives its worker to other connections, then goes on
   with the input it already has. A client that streams a body in many small
   chunks no longer keeps a reactor worker for a whole receive buffer of them.
+- A connection that answered its last request in full and is closing gives
+  its connection seats back as soon as its whole answer is with the kernel,
+  rather than after the FIN and the linger. It holds a place in a closing
+  allowance until it is closed: half the headroom between the soft cap and the
+  hard cap, 8 places for `Workers::blocking(8)`. When that is full, a close
+  keeps its seats until it ends, as before. Clients that open a connection per
+  request are no longer refused as busy while the server is at about half its
+  capacity. A client still reading its answer keeps its seat.
+- `Envelope::worker` documents that it is net-io's own worker id.
 
 ---
 

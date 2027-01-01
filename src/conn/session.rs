@@ -42,6 +42,9 @@ impl Waker for CompleterWaker {
 /// service and hook types.
 pub(crate) struct Runtime {
     pub(crate) global: Arc<Cap>,
+    /// Connections whose close began after a full answer and whose seats are
+    /// back already, up to its bound (D-178).
+    pub(crate) closing: Arc<Cap>,
     /// One waker per worker, made on first use (no allocation per connection).
     wakers: Box<[OnceLock<Arc<dyn Waker>>]>,
     /// The blocking driver runs the server (see [`ServeSession::rearm`]).
@@ -55,12 +58,14 @@ pub(crate) struct Runtime {
 impl Runtime {
     pub(crate) fn new(
         global: Option<u32>,
+        closing: u32,
         workers: u16,
         blocking: bool,
         clock: Option<Arc<dyn net_io::Clock>>,
     ) -> Runtime {
         Runtime {
             global: Cap::new(global),
+            closing: Cap::new(Some(closing)),
             wakers: (0..workers.max(1)).map(|_| OnceLock::new()).collect(),
             blocking,
             quiet: Quiet::new(workers),
@@ -207,6 +212,26 @@ impl<F: Family, S: Service<F>, H: Hooks> ServeSession<F, S, H> {
     /// the worker waits for input again, so a `WsSender` push never waits
     /// for the next ping. A post it finds comes in as `on_wake`; none, as
     /// the park's timeout, which goes on as this write's `on_writable` did.
+    /// A close after a full answer gives the seats back as it begins, once
+    /// every byte is with the kernel (D-178): with output still queued it
+    /// flushes first and closes from `on_writable`, so a slow reader keeps
+    /// its seats while it reads. What is left is the FIN and the linger,
+    /// which hold a place in the closing allowance instead; when that is
+    /// full, the seats stay until `on_close`.
+    fn closing(&mut self, s: net_io::Step, cx: &mut SessionContext<'_>) -> net_io::Step {
+        if s != net_io::Step::Close || self.over_cap || !self.conn.answered_close() {
+            return s;
+        }
+        if !cx.output().is_empty() {
+            self.resume = Some(Step::Close);
+            return net_io::Step::Write;
+        }
+        if let Some(seat) = &self.seat {
+            seat.0.close_early();
+        }
+        s
+    }
+
     fn rearm(&mut self, s: net_io::Step, now: Instant) -> net_io::Step {
         if self.rt.blocking && s == net_io::Step::Read && self.conn.is_upgraded() {
             self.rearm = true;
@@ -224,7 +249,8 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
             held: &mut self.held,
         };
         let s = self.conn.on_open(&mut io, self.over_cap);
-        handed(s, cx, &mut self.resume)
+        let s = handed(s, cx, &mut self.resume);
+        self.closing(s, cx)
     }
 
     fn on_data(&mut self, cx: &mut SessionContext<'_>, input: &mut Input) -> net_io::Step {
@@ -235,7 +261,8 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
         };
         let (n, s) = self.conn.on_data(&mut io, input.bytes());
         input.consume(n);
-        handed(s, cx, &mut self.resume)
+        let s = handed(s, cx, &mut self.resume);
+        self.closing(s, cx)
     }
 
     fn on_writable(&mut self, cx: &mut SessionContext<'_>) -> net_io::Step {
@@ -247,7 +274,8 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
         // step continues with what the machine does after a write (pipelined
         // input already in the engine).
         if let Some(s @ (Step::Park { .. } | Step::Close)) = self.resume.take() {
-            return step(s);
+            let s = step(s);
+            return self.closing(s, cx);
         }
         let mut io = NetIo {
             cx: &mut *cx,
@@ -256,6 +284,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
         };
         let s = self.conn.on_writable(&mut io);
         let s = handed(s, cx, &mut self.resume);
+        let s = self.closing(s, cx);
         let now = cx.now();
         self.rearm(s, now)
     }
@@ -268,7 +297,8 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
             held: &mut self.held,
         };
         let s = self.conn.on_wake(&mut io, token, value);
-        handed(s, cx, &mut self.resume)
+        let s = handed(s, cx, &mut self.resume);
+        self.closing(s, cx)
     }
 
     fn on_drain(&mut self, cx: &mut SessionContext<'_>) -> net_io::Step {
@@ -291,7 +321,8 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
                 held: &mut self.held,
             };
             let s = self.conn.on_writable(&mut io);
-            return handed(s, cx, &mut self.resume);
+            let s = handed(s, cx, &mut self.resume);
+            return self.closing(s, cx);
         }
         let which = match which {
             TimeoutKind::Exchange => Timeout::Exchange,
@@ -329,7 +360,8 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
             held: &mut self.held,
         };
         let s = self.conn.on_peer_closed(&mut io);
-        handed(s, cx, &mut self.resume)
+        let s = handed(s, cx, &mut self.resume);
+        self.closing(s, cx)
     }
 
     fn on_peer_closed_while_parked(&mut self, _cx: &mut SessionContext<'_>) -> net_io::ParkedFin {
@@ -470,6 +502,7 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> Factory<F, S, H> {
             dedicated,
             &runtime.cap,
             profile_cap,
+            Some(&self.rt.closing),
             info.id,
             info.accepted_at,
             grace,

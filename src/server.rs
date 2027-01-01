@@ -721,6 +721,7 @@ where
             .collect();
         let rt = Arc::new(Runtime::new(
             Some(shared_seats(soft, &profiles)),
+            crate::conn::closing_allowance(soft, hard),
             all_workers,
             workers.resolved() == DriverKind::Blocking,
             clock.clone(),

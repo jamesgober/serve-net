@@ -164,7 +164,9 @@ impl Limits {
 
     /// How far net-io's hard cap sits above the soft cap. Default one eighth
     /// of the soft cap on the reactor and a third on the blocking driver, at
-    /// least 16.
+    /// least 16. Half of it is the closing allowance: connections that
+    /// answered in full and are closing give their soft-cap seats back and
+    /// wait out the FIN and the linger there. A headroom of 0 gives none.
     #[must_use]
     pub const fn hard_cap_headroom(mut self, n: u32) -> Self {
         self.hard_cap_headroom = Some(n);

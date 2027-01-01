@@ -119,7 +119,10 @@ impl Envelope {
         self.deadline
     }
 
-    /// The worker that owns the connection.
+    /// The worker that owns the connection: net-io's own id, so a service
+    /// that opens a connection to another server can ask net-io to run it
+    /// on this same worker (its `DialSpec::worker`). A service run as an
+    /// `Offload` job is on a pool thread, not on this worker.
     #[must_use]
     pub fn worker(&self) -> WorkerId {
         self.worker
