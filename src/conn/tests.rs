@@ -1013,7 +1013,7 @@ mod props {
                 guard += 1;
                 io.budget = budget;
                 step = match step {
-                    Step::Write => c.on_writable(&mut io),
+                    Step::Write | Step::Yield => c.on_writable(&mut io),
                     Step::Park { .. } => c.on_timeout(&mut io, Timeout::Park),
                     Step::Read if at < input.len() => {
                         let end = (at + cut.next().unwrap_or(1)).min(input.len());
@@ -1194,30 +1194,76 @@ impl HttpService for PieceCount {
     }
 }
 
-#[test]
-fn test_pieces_per_callback_are_bounded_by_the_input() {
+/// Answers each piece in `call` and the last with a reply.
+struct SyncPieces(Arc<AtomicU32>);
+
+impl HttpService for SyncPieces {
+    fn head(&self, _h: &HttpHead<'_>, _e: &mut Envelope) -> HeadAction {
+        HeadAction::ProceedWith(BodyPolicy::Stream)
+    }
+    fn call(&self, req: &HttpRequest<'_>, _e: &Envelope, reply: &mut HttpReply) -> Outcome {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        if matches!(req.body(), crate::HttpBody::Chunk { last: true, .. }) {
+            reply.text(200, "done");
+            Outcome::Done
+        } else {
+            Outcome::More
+        }
+    }
+}
+
+/// Streams `pieces` one-byte chunks and checks that no callback takes more
+/// than the per-wake cap of them: the cap yields, and `on_writable` goes on.
+fn pieces_count_against_the_cap<S: HttpService + 'static>(
+    make: impl Fn(Arc<AtomicU32>) -> S,
+    pieces: usize,
+) {
     let calls = Arc::new(AtomicU32::new(0));
-    let (mut c, mut io) = conn(PieceCount(Arc::clone(&calls)), Profile::new(ProfileId(0)));
+    let (mut c, mut io) = conn(make(Arc::clone(&calls)), Profile::new(ProfileId(0)));
     c.on_open(&mut io, false);
     let _ = c.on_data(
         &mut io,
         b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n",
     );
-    for size in [16 * 1024usize, 64 * 1024] {
-        calls.store(0, Ordering::Relaxed);
-        let input: Vec<u8> = b"1\r\nx\r\n"
-            .iter()
-            .copied()
-            .cycle()
-            .take(size / 6 * 6)
-            .collect();
-        let (n, step) = c.on_data(&mut io, &input);
-        println!(
-            "{size} bytes: {n} taken, {} calls, {step:?}",
-            calls.load(Ordering::Relaxed)
-        );
-        assert_eq!(calls.load(Ordering::Relaxed) as usize, size / 6);
+    let input: Vec<u8> = b"1\r\nx\r\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(pieces * 6)
+        .collect();
+    let taken = |calls: &AtomicU32| calls.load(Ordering::Relaxed) as usize;
+    let mut at = 0;
+    let mut yields = 0;
+    for _ in 0..100_000 {
+        let before = taken(&calls);
+        let (n, mut step) = c.on_data(&mut io, &input[at..]);
+        at += n;
+        assert!(taken(&calls) - before <= 16, "one callback took too many");
+        while step == Step::Yield {
+            yields += 1;
+            let before = taken(&calls);
+            step = c.on_writable(&mut io);
+            assert!(taken(&calls) - before <= 16, "one turn took too many");
+        }
+        assert_eq!(step, Step::Read);
+        if at >= input.len() {
+            break;
+        }
     }
+    assert_eq!(taken(&calls), pieces, "every piece was taken");
+    // A callback that ends because the engine needs input does not yield, so
+    // some runs of 16 end short; most do not.
+    assert!(yields >= pieces / 32, "{yields} yields for {pieces} pieces");
+}
+
+#[test]
+fn test_pieces_taken_through_a_token_count_against_the_cap() {
+    pieces_count_against_the_cap(PieceCount, 64 * 1024 / 6);
+}
+
+#[test]
+fn test_pieces_answered_in_call_count_against_the_cap() {
+    pieces_count_against_the_cap(SyncPieces, 64 * 1024 / 6);
 }
 
 #[test]

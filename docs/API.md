@@ -1798,7 +1798,7 @@ impl Limits {
     pub const fn write_stall(self, d: Duration) -> Self;              // default 30 s
     pub const fn min_rate(self, bytes_per_sec: u32, window: Duration) -> Self;   // default 256 B/s over 10 s; 0 disables (warning)
     pub const fn max_body(self, bytes: u64) -> Self;                  // default 1 MiB
-    pub const fn max_pipelined_per_wake(self, n: u16) -> Self;        // default 16
+    pub const fn max_pipelined_per_wake(self, n: u16) -> Self;        // default 16; requests and streamed body pieces
     pub const fn max_pending_output(self, bytes: u32) -> Self;        // default 256 KiB
     pub const fn max_deferred_per_worker(self, n: u32) -> Self;       // default 4,096
     pub const fn max_connections(self, n: u32) -> Self;               // soft cap, server-wide

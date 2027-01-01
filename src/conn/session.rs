@@ -149,6 +149,7 @@ fn step(s: Step) -> net_io::Step {
     match s {
         Step::Read => net_io::Step::Read,
         Step::Write => net_io::Step::Write,
+        Step::Yield => net_io::Step::Yield,
         Step::Park { until } => net_io::Step::Park { until: Some(until) },
         Step::Close => net_io::Step::Close,
         Step::Abort => net_io::Step::Abort,

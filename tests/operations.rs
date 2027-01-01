@@ -17,12 +17,26 @@ use serve_net::{
 
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
 
+/// Sends `request` and reads until the server closes (5 s at most). An I/O
+/// error is printed with its OS code, so a failed check shows whether the
+/// server answered, refused, or the client's socket failed.
 fn ask(addr: SocketAddr, request: &[u8]) -> String {
-    let mut s = TcpStream::connect(addr).unwrap();
+    let started = Instant::now();
+    let mut s = TcpStream::connect(addr)
+        .unwrap_or_else(|e| panic!("connect to {addr}: {e} (os {:?})", e.raw_os_error()));
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    s.write_all(request).unwrap();
+    s.write_all(request)
+        .unwrap_or_else(|e| panic!("write to {addr}: {e} (os {:?})", e.raw_os_error()));
     let mut got = String::new();
-    let _ = s.read_to_string(&mut got);
+    if let Err(e) = s.read_to_string(&mut got) {
+        eprintln!(
+            "ask {addr}: read failed after {:?} with {} bytes: {e} (kind {:?}, os {:?})",
+            started.elapsed(),
+            got.len(),
+            e.kind(),
+            e.raw_os_error()
+        );
+    }
     got
 }
 
@@ -715,7 +729,12 @@ fn test_health_reports_one_stalled_worker_under_load() {
     let (entered_tx, released) = (Mutex::new(entered_tx), Mutex::new(released));
     let server = Server::builder()
         .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
-        .workers(serve_net::Workers::blocking(8))
+        // The blocking pool's soft cap is three quarters of it, and a load
+        // client's previous connection holds its seat until its close is
+        // done, so 3 reconnecting clients and the stalled one can hold 7
+        // seats at once: 8 threads (cap 6) met a busy 503 one run in a few
+        // hundred on Windows; 16 (cap 12) leave room.
+        .workers(serve_net::Workers::blocking(16))
         .serve(serve_net::handler(move |req, reply| {
             if req.path() == "/stall" {
                 entered_tx.lock().unwrap().send(()).unwrap();
@@ -728,12 +747,18 @@ fn test_health_reports_one_stalled_worker_under_load() {
         .unwrap();
     let addr = server.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
+    // What a load request got instead of a 200, checked at the end with the
+    // server's counters beside it.
+    let wrong = Arc::new(Mutex::new(Vec::<String>::new()));
     let load: Vec<_> = (0..3)
         .map(|_| {
-            let stop = Arc::clone(&stop);
+            let (stop, wrong) = (Arc::clone(&stop), Arc::clone(&wrong));
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    assert!(ask(addr, GET).starts_with("HTTP/1.1 200"));
+                    let got = ask(addr, GET);
+                    if !got.starts_with("HTTP/1.1 200") {
+                        wrong.lock().unwrap().push(got);
+                    }
                 }
             })
         })
@@ -772,7 +797,11 @@ fn test_health_reports_one_stalled_worker_under_load() {
     );
 
     release.send(()).unwrap();
-    assert!(stalled.join().unwrap().starts_with("HTTP/1.1 200"));
+    let got = stalled.join().unwrap();
+    assert!(
+        got.starts_with("HTTP/1.1 200"),
+        "the stalled request got {got:?}"
+    );
     let deadline = Instant::now() + Duration::from_secs(5);
     while server.health() != Health::Ok {
         assert!(Instant::now() < deadline, "{:?}", server.health());
@@ -782,5 +811,17 @@ fn test_health_reports_one_stalled_worker_under_load() {
     for l in load {
         l.join().unwrap();
     }
+    let wrong = wrong.lock().unwrap();
+    let stats = server.stats();
+    assert!(
+        wrong.is_empty(),
+        "{} load requests got no 200: {:?}; shed {}, of them silent {}, busy refusals {}, transport {:?}",
+        wrong.len(),
+        *wrong,
+        stats.shed,
+        stats.shed_silent,
+        stats.refused_for(serve_net::engine::RefusalKind::Busy),
+        stats.transport
+    );
     let _ = server.drain(Duration::from_secs(1));
 }
