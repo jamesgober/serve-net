@@ -12,7 +12,7 @@
 ## [Unreleased]
 
 ### Changed
-- Requires net-io 0.8.15.
+- Requires net-io 0.8.17.
 - Pieces of a streamed request body count against
   `Limits::max_pipelined_per_wake` like requests. After that many pieces in
   one turn the connection gives its worker to other connections, then goes on
