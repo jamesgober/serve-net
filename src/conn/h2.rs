@@ -268,8 +268,8 @@ mod imp {
                             continue;
                         }
                         if let Some(st) = link.streams.get_mut(&id) {
-                            let over = take_body(st, data, self.wipe);
-                            if !over && st.body_open {
+                            let taken = take_body(st, data, self.wipe);
+                            if taken != Taken::Over && st.body_open {
                                 // Held for the service: released once it
                                 // has the piece.
                                 st.held = st.held.saturating_add(data.len());
@@ -278,7 +278,7 @@ mod imp {
                             if end_stream {
                                 st.peer_ended = true;
                             }
-                            complete = Some((id, over, end_stream));
+                            complete = Some((id, taken, end_stream));
                         }
                         release = Some((stream, free));
                     }
@@ -286,7 +286,7 @@ mod imp {
                         let id = stream.value();
                         if let Some(st) = link.streams.get_mut(&id) {
                             st.peer_ended = true;
-                            complete = Some((id, false, true));
+                            complete = Some((id, Taken::Fits, true));
                         }
                     }
                     Some(Event::Reset { stream, .. }) => {
@@ -300,15 +300,25 @@ mod imp {
                         link.conn.release(stream, n);
                     }
                 }
-                if let Some((id, over, ended)) = complete {
+                if let Some((id, taken, ended)) = complete {
                     let Some(st) = link.streams.get(&id) else {
                         continue;
                     };
                     // A streamed body's bytes wait for the pass after the
                     // input (`h2_resume_sending`): what one read brought is
                     // one piece, however many frames carried it.
-                    if over {
+                    if taken == Taken::Over {
                         self.h2_too_large(io, link, id);
+                    } else if taken == Taken::Past {
+                        // A dropped body past its limit: the service is
+                        // called now, as over HTTP/1.1, once. Its reply goes
+                        // out whole and the stream is reset with NO_ERROR
+                        // (`h2_end_stream`); the connection stays. Bytes that
+                        // come meanwhile are dropped and their window given
+                        // back, so the other streams never wait on them.
+                        if st.phase == Phase2::Reading {
+                            self.h2_dispatch(io, link, id, None);
+                        }
                     } else if !st.body_open
                         && ended
                         && st.phase == Phase2::Reading
@@ -1755,33 +1765,49 @@ mod imp {
         }
     }
 
-    /// Takes a piece of a request body under the stream's policy; returns
-    /// whether it went over the policy's limit. A streamed body's bytes wait
-    /// in the exchange's body until the service takes them; once the body
-    /// was dropped they are only counted.
-    fn take_body<F: Family>(st: &mut H2Stream<F>, data: &[u8], wipe: bool) -> bool {
+    /// What a piece of a request body did under the stream's policy.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Taken {
+        /// Within the limit.
+        Fits,
+        /// Over a limit that refuses: 413, or a reset once a reply started.
+        Over,
+        /// A dropped body past its `max`: the service answers now.
+        Past,
+    }
+
+    /// Takes a piece of a request body under the stream's policy. A
+    /// streamed body's bytes wait in the exchange's body until the service
+    /// takes them; once the body was dropped they are only counted.
+    fn take_body<F: Family>(st: &mut H2Stream<F>, data: &[u8], wipe: bool) -> Taken {
         let n = data.len() as u64;
         let Some(r) = st.ex.request.as_mut() else {
-            return false;
+            return Taken::Fits;
         };
         r.bytes_in = r.bytes_in.saturating_add(n);
         match st.policy {
             BodyPolicy::Buffer { max } => {
                 if st.ex.body.len() as u64 + n > max {
-                    return true;
+                    return Taken::Over;
                 }
                 crate::engine::extend_wiping(&mut st.ex.body, data, wipe);
-                false
+                Taken::Fits
             }
-            BodyPolicy::Discard { max } => r.bytes_in.saturating_sub(r.head_bytes) > max,
+            BodyPolicy::Discard { max } => {
+                if r.bytes_in.saturating_sub(r.head_bytes) > max {
+                    Taken::Past
+                } else {
+                    Taken::Fits
+                }
+            }
             BodyPolicy::Stream => {
                 if r.bytes_in > r.bytes_in_limit {
-                    return true;
+                    return Taken::Over;
                 }
                 if st.body_open {
                     crate::engine::extend_wiping(&mut st.ex.body, data, wipe);
                 }
-                false
+                Taken::Fits
             }
         }
     }

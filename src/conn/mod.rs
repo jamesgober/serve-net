@@ -1623,7 +1623,12 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             }
             Admission::Kill => return Some(self.kill()),
         };
-        if expects && engine!(self).send_continue(&mut self.out).is_ok() {
+        // A body that is only dropped gets no 100 Continue: that would
+        // invite bytes the service never sees (RFC 9110 section 10.1.1).
+        let unasked = expects
+            && matches!(policy, BodyPolicy::Discard { .. })
+            && engine!(self).declared_length() != Some(0);
+        if expects && !unasked && engine!(self).send_continue(&mut self.out).is_ok() {
             let _ = self.flush_partial(io);
         }
         ex!(self).body.clear();
@@ -1633,6 +1638,15 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         io.set_exchange_deadline(Some(ex!(self).env.deadline));
         if control == ControlState::Draining || io.draining() {
             engine!(self).close_after_reply();
+        }
+        if unasked {
+            // A client that waits for the 100 may never send the body, so
+            // the service is called now, and the connection closes after the
+            // reply: whatever of the body follows is never read.
+            if let Some(r) = self.request_mut() {
+                r.discard_over = true;
+            }
+            return Some(self.dispatch(io));
         }
         None
     }

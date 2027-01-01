@@ -18,7 +18,11 @@ pub enum BodyPolicy {
         max: u64,
     },
     /// Read and drop up to `max` bytes so the connection stays usable; beyond
-    /// it, close after the reply.
+    /// it, the service is called at once and the connection closes after the
+    /// reply (over HTTP/2, the stream is reset with `NO_ERROR` once the reply
+    /// is out, and the connection goes on). A request that expects `100
+    /// Continue` gets none: the service is called at once, and over HTTP/1.1
+    /// the connection closes after the reply.
     Discard {
         /// The most bytes read and dropped.
         max: u64,
