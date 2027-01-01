@@ -11,6 +11,16 @@
 
 ## [Unreleased]
 
+### Changed
+- Requires net-io 0.8.14.
+
+### Fixed
+- An HTTP/1.1 client that resets its connection while its reply is deferred
+  is noticed at once on both drivers: `ReplyToken::is_cancelled` turns true
+  and the reply is dropped, where before it was noticed only at the reply's
+  deadline. A client that sends a FIN still gets its reply: it may have
+  closed only its sending side and be waiting for the answer.
+
 ---
 
 ## [0.12.8] - 2026-12-31

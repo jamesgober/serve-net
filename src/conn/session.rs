@@ -331,6 +331,16 @@ impl<F: Family, S: Service<F> + 'static, H: Hooks> net_io::Session for ServeSess
         handed(s, cx, &mut self.resume)
     }
 
+    fn on_peer_closed_while_parked(&mut self, _cx: &mut SessionContext<'_>) -> net_io::ParkedFin {
+        // A FIN says the peer sends nothing more, not that it left: a client
+        // may close only its sending side and wait for its answer. The park
+        // goes on and the reply is written when it comes; the next read gets
+        // the bytes sent before the FIN, then the end of stream. A reset is
+        // not reported here: net-io closes with `PeerReset`, and `on_close`
+        // cancels the reply (D-173, D-175).
+        net_io::ParkedFin::KeepParking
+    }
+
     fn on_denied(&mut self, code: u16, output: &mut net_io::Output) {
         let refusal = self.conn.on_denied(code, self.worker);
         // net-io sends this once, bounded by its refusal limit; what does not
