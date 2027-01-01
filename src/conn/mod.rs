@@ -40,6 +40,7 @@ use exchange::{Admission, Exchange, Gate, Start};
 mod exchange;
 mod h2;
 mod seat;
+pub(crate) use seat::closing_allowance;
 pub(crate) mod session;
 #[cfg(all(test, feature = "http1"))]
 mod tests;
@@ -508,6 +509,9 @@ pub(crate) struct Conn<F: Family, S: Service<F>, H: Hooks> {
     control: ControlState,
     end: Option<EndReason>,
     closing_after_write: bool,
+    /// The connection closes after answering its last request in full: its
+    /// seats may go back as the close begins (D-178).
+    answered_close: bool,
     /// The piece of a streamed body this dispatch hands over: whether it is
     /// the last.
     chunk: Option<bool>,
@@ -629,6 +633,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             control,
             end: None,
             closing_after_write: false,
+            answered_close: false,
             chunk: None,
             body_open: false,
             reply_stream: false,
@@ -1165,6 +1170,17 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         }
     }
 
+    /// The connection closes after answering its last request in full, with
+    /// nothing left to send of its own (D-178).
+    pub(crate) fn answered_close(&self) -> bool {
+        self.answered_close && self.state == State::Closed
+    }
+
+    /// Counts a close after a full answer that kept its seats (D-178).
+    pub(crate) fn count_kept_seats(&self, worker: u16) {
+        self.shared.counters.count(worker, Count::ClosesKeptSeats);
+    }
+
     /// The connection switched protocols (a WebSocket, after its 101).
     pub(crate) fn is_upgraded(&self) -> bool {
         self.state == State::Upgraded
@@ -1249,6 +1265,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 if self.closing_after_write || !engine!(self).keep_alive() {
                     self.state = State::Closed;
                     self.end.get_or_insert(EndReason::ClientClose);
+                    self.answered_close = true;
                     return Step::Close;
                 }
                 self.state = State::AwaitHead;

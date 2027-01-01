@@ -11,13 +11,32 @@
 
 ## [Unreleased]
 
+---
+
+## [0.12.10] - 2027-01-01
+
+### Added
+- `Stats::closes_kept_seats` counts closes that found the closing allowance
+  full and kept their seats. When it grows under load, raise
+  `Limits::hard_cap_headroom`.
+
 ### Changed
-- Requires net-io 0.8.15.
+- Requires net-io 0.8.17.
 - Pieces of a streamed request body count against
   `Limits::max_pipelined_per_wake` like requests. After that many pieces in
   one turn the connection gives its worker to other connections, then goes on
   with the input it already has. A client that streams a body in many small
   chunks no longer keeps a reactor worker for a whole receive buffer of them.
+- A connection that answered its last request in full and is closing gives
+  its connection seats back as soon as its whole answer is with the kernel,
+  rather than after the FIN and the linger. It holds a place in a closing
+  allowance until it is closed: half the headroom between the soft cap and the
+  hard cap, 8 places for `Workers::blocking(8)`. When that is full, a close
+  keeps its seats until it ends, as before. Clients that open a connection per
+  request are refused as busy far less often, and only when more closes are
+  waiting for their clients than the allowance holds. A client still reading
+  its answer keeps its seat.
+- `Envelope::worker` documents that it is net-io's own worker id.
 
 ---
 
@@ -1165,7 +1184,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.9...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.10...HEAD
+[0.12.10]: https://github.com/jamesgober/serve-net/compare/v0.12.9...v0.12.10
 [0.12.9]: https://github.com/jamesgober/serve-net/compare/v0.12.8...v0.12.9
 [0.12.8]: https://github.com/jamesgober/serve-net/compare/v0.12.7...v0.12.8
 [0.12.7]: https://github.com/jamesgober/serve-net/compare/v0.12.6...v0.12.7

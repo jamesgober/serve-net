@@ -9,6 +9,12 @@
 //! new connection is served instead of refused. A connection that sent a
 //! full head (a request in progress, a reply, a WebSocket, a parked reply,
 //! a keep-alive connection between requests) is never in the list.
+//!
+//! A connection that answered its last request in full and has handed every
+//! byte to the kernel gives its seats back when its close begins, and holds
+//! a place in the closing allowance instead until net-io has sent its FIN and
+//! run out the linger (D-178). The allowance is bounded; when it is full the
+//! connection keeps its seats until it is closed, as before.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -77,6 +83,9 @@ const SPOKE: u8 = 1;
 const SHED: u8 = 2;
 /// The connection closed and its seats are back.
 const DONE: u8 = 3;
+/// Closing after a full answer: the seats are back, and the connection holds
+/// a place in the closing allowance until it is closed.
+const CLOSING: u8 = 4;
 
 /// Which of a new seat's caps were over their limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,6 +97,18 @@ impl Over {
     }
 }
 
+/// What [`Seat::close_early`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Early {
+    /// The seats went back; a place in the closing allowance is held.
+    Moved,
+    /// The allowance was full: the seats stay until the close ends.
+    Full,
+    /// Nothing to move: the seat never spoke, or already moved, was shed,
+    /// or was released.
+    Stays,
+}
+
 /// A connection's seats under the pool (global or a profile's dedicated
 /// seats), listener, and profile caps. Shared between the connection and,
 /// while it is quiet, the shedding list; exactly one of them gives the seats
@@ -95,6 +116,8 @@ impl Over {
 #[derive(Debug)]
 pub(crate) struct Seat {
     caps: [Option<Arc<Cap>>; 3],
+    /// The closing allowance this seat moves to when its close begins.
+    closing: Option<Arc<Cap>>,
     state: AtomicU8,
     /// When the grace runs from: the accept, as for `head_timeout`.
     since: Instant,
@@ -105,11 +128,13 @@ pub(crate) struct Seat {
 
 impl Seat {
     /// Takes the seats; the second value says which caps are now over.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn take(
         global: &Arc<Cap>,
         dedicated: Option<&Arc<Cap>>,
         listener: &Arc<Cap>,
         profile: Option<&Arc<Cap>>,
+        closing: Option<&Arc<Cap>>,
         id: net_io::ConnectionId,
         since: Instant,
         grace: Option<Duration>,
@@ -133,6 +158,7 @@ impl Seat {
                 Some(Arc::clone(listener)),
                 profile.cloned(),
             ],
+            closing: closing.cloned(),
             // Quiet until it speaks, when shedding is on; a seat that is
             // never registered is never looked at.
             state: AtomicU8::new(if grace.is_some() { QUIET } else { SPOKE }),
@@ -182,17 +208,54 @@ impl Seat {
             .compare_exchange(QUIET, SPOKE, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => true,
-            Err(now) => now == SPOKE,
+            Err(now) => now == SPOKE || now == CLOSING,
         }
     }
 
-    /// The connection closed: gives the seats back unless the shedder did.
-    /// `true` when it was shed.
+    /// The connection answered in full and its close begins: gives the seats
+    /// back now and takes a place in the closing allowance, which `release`
+    /// gives back. Nothing changes when the allowance is full (`Full`), or
+    /// when the seat never spoke or already moved, was shed, or was released
+    /// (`Stays`).
+    pub(crate) fn close_early(&self) -> Early {
+        let Some(allowance) = &self.closing else {
+            return Early::Stays;
+        };
+        if self.state.load(Ordering::Acquire) != SPOKE {
+            return Early::Stays;
+        }
+        if !allowance.try_take() {
+            return Early::Full;
+        }
+        match self
+            .state
+            .compare_exchange(SPOKE, CLOSING, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                self.give_back();
+                Early::Moved
+            }
+            Err(_) => {
+                allowance.give_back();
+                Early::Stays
+            }
+        }
+    }
+
+    /// The connection closed: gives the seats back unless the shedder did,
+    /// or its place in the closing allowance if the seats went back when the
+    /// close began. `true` when it was shed.
     pub(crate) fn release(&self) -> bool {
         let before = self.state.swap(DONE, Ordering::AcqRel);
         match before {
             SHED => true,
             DONE => false,
+            CLOSING => {
+                if let Some(allowance) = &self.closing {
+                    allowance.give_back();
+                }
+                false
+            }
             _ => {
                 self.give_back();
                 false
@@ -210,6 +273,16 @@ impl Drop for SeatGuard {
     fn drop(&mut self) {
         self.0.release();
     }
+}
+
+/// The closing allowance's bound (D-178): half the headroom between the
+/// soft cap and net-io's hard cap. A closing connection is still open, so it
+/// must fit under the hard cap, and the other half of the headroom stays for
+/// the busy refusals written over the soft cap (on the blocking driver each
+/// of them, and each closing connection, holds a thread). A headroom of 0
+/// gives no allowance: every close keeps its seats, as before.
+pub(crate) fn closing_allowance(soft: u32, hard: u32) -> u32 {
+    hard.saturating_sub(soft) / 2
 }
 
 /// How net-io is asked to close a shed connection. The code tells nothing
@@ -399,7 +472,16 @@ mod tests {
     const GRACE: Duration = Duration::from_millis(100);
 
     fn seat(c: &Caps, listener: &Arc<Cap>, n: u64, at: Instant) -> (Arc<Seat>, Over) {
-        Seat::take(&c.global, None, listener, None, id(n), at, Some(GRACE))
+        Seat::take(
+            &c.global,
+            None,
+            listener,
+            None,
+            None,
+            id(n),
+            at,
+            Some(GRACE),
+        )
     }
 
     #[test]
@@ -487,7 +569,7 @@ mod tests {
         let c = caps(1);
         let q = Quiet::new(1);
         let t0 = Instant::now();
-        let (first, _) = Seat::take(&c.global, None, &c.a, None, id(1), t0, None);
+        let (first, _) = Seat::take(&c.global, None, &c.a, None, None, id(1), t0, None);
         q.register(0, &first);
         assert_eq!(q.len(), 0);
         let later = t0 + Duration::from_secs(5);
@@ -535,6 +617,7 @@ mod tests {
                         None,
                         &c.a,
                         with_profile.then_some(&profile),
+                        None,
                         id(u64::from(i) + 1),
                         t0,
                         Some(GRACE),
@@ -555,6 +638,165 @@ mod tests {
         let size = std::mem::size_of::<Seat>();
         eprintln!("SEAT {size}");
         assert!(size <= 80, "{size}");
+    }
+
+    fn spoken(c: &Caps, profile: &Arc<Cap>, allowance: &Arc<Cap>, n: u64) -> Arc<Seat> {
+        let (s, _) = Seat::take(
+            &c.global,
+            None,
+            &c.a,
+            Some(profile),
+            Some(allowance),
+            id(n),
+            Instant::now(),
+            Some(GRACE),
+        );
+        assert!(s.speak());
+        s
+    }
+
+    fn all_zero(c: &Caps, profile: &Arc<Cap>, allowance: &Arc<Cap>) {
+        assert_eq!(
+            (
+                c.global.open(),
+                c.a.open(),
+                profile.open(),
+                allowance.open()
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn test_seat_a_close_after_an_answer_moves_to_the_allowance() {
+        let c = caps(10);
+        let profile = Cap::new(Some(10));
+        let allowance = Cap::new(Some(2));
+        let s = spoken(&c, &profile, &allowance, 1);
+        assert_eq!(s.close_early(), Early::Moved);
+        assert_eq!(
+            (
+                c.global.open(),
+                c.a.open(),
+                profile.open(),
+                allowance.open()
+            ),
+            (0, 0, 0, 1)
+        );
+        assert!(!s.release());
+        all_zero(&c, &profile, &allowance);
+    }
+
+    #[test]
+    fn test_seat_given_back_twice_or_killed_while_closing_leaves_every_count_at_zero() {
+        let c = caps(10);
+        let profile = Cap::new(Some(10));
+        let allowance = Cap::new(Some(4));
+        // Twice at the close, then the close itself, twice.
+        let s = spoken(&c, &profile, &allowance, 1);
+        assert_eq!(s.close_early(), Early::Moved);
+        assert_eq!(s.close_early(), Early::Stays);
+        assert!(!s.release());
+        assert!(!s.release());
+        all_zero(&c, &profile, &allowance);
+        // Killed during the linger: `on_close` and then the guard's drop.
+        let s = spoken(&c, &profile, &allowance, 2);
+        assert_eq!(s.close_early(), Early::Moved);
+        drop(SeatGuard(Arc::clone(&s)));
+        assert_eq!(s.close_early(), Early::Stays);
+        assert!(!s.release());
+        all_zero(&c, &profile, &allowance);
+        // Released first: the move at close changes nothing.
+        let s = spoken(&c, &profile, &allowance, 3);
+        assert!(!s.release());
+        assert_eq!(s.close_early(), Early::Stays);
+        all_zero(&c, &profile, &allowance);
+    }
+
+    #[test]
+    fn test_seat_a_full_allowance_keeps_the_seats_until_the_close() {
+        let c = caps(10);
+        let profile = Cap::new(Some(10));
+        let allowance = Cap::new(Some(1));
+        let first = spoken(&c, &profile, &allowance, 1);
+        let second = spoken(&c, &profile, &allowance, 2);
+        assert_eq!(first.close_early(), Early::Moved);
+        assert_eq!(second.close_early(), Early::Full);
+        assert_eq!((c.global.open(), allowance.open()), (1, 1));
+        assert!(!second.release());
+        assert!(!first.release());
+        all_zero(&c, &profile, &allowance);
+    }
+
+    #[test]
+    fn test_seat_an_allowance_of_zero_is_always_full() {
+        let c = caps(10);
+        let profile = Cap::new(Some(10));
+        let allowance = Cap::new(Some(0));
+        let s = spoken(&c, &profile, &allowance, 1);
+        assert_eq!(s.close_early(), Early::Full);
+        assert_eq!((c.global.open(), allowance.open()), (1, 0));
+        assert!(!s.release());
+        all_zero(&c, &profile, &allowance);
+    }
+
+    #[test]
+    fn test_seat_only_a_seat_that_spoke_moves_at_close() {
+        let c = caps(1);
+        let profile = Cap::new(None);
+        let allowance = Cap::new(Some(4));
+        let q = Quiet::new(1);
+        let t0 = Instant::now();
+        // Quiet: never answered.
+        let (quiet, _) = Seat::take(
+            &c.global,
+            None,
+            &c.a,
+            Some(&profile),
+            Some(&allowance),
+            id(1),
+            t0,
+            Some(GRACE),
+        );
+        assert_eq!(quiet.close_early(), Early::Stays);
+        assert_eq!(allowance.open(), 0);
+        // Shed: its seats went back with the shed.
+        q.register(0, &quiet);
+        let later = t0 + Duration::from_secs(5);
+        let (next, over) = Seat::take(
+            &c.global,
+            None,
+            &c.a,
+            Some(&profile),
+            Some(&allowance),
+            id(2),
+            later,
+            Some(GRACE),
+        );
+        let shed = q.shed_with(&next, over, later, |_| {});
+        assert!(shed);
+        assert_eq!(quiet.close_early(), Early::Stays);
+        assert!(quiet.release());
+        assert!(next.speak());
+        assert!(!next.release());
+        all_zero(&c, &profile, &allowance);
+        // No allowance configured (a seat taken without one).
+        let (none, _) = Seat::take(&c.global, None, &c.a, None, None, id(3), t0, None);
+        assert_eq!(none.close_early(), Early::Stays);
+        assert!(!none.release());
+        assert_eq!(c.global.open(), 0);
+    }
+
+    #[test]
+    fn test_seat_the_closing_allowance_bound() {
+        // Blocking(8): soft 6, hard 22. The default pool of 256: soft 192,
+        // hard 256. The reactor's default room: soft 8,750, hard 10,000;
+        // with max_connections(6): hard 22.
+        assert_eq!(closing_allowance(6, 22), 8);
+        assert_eq!(closing_allowance(192, 256), 32);
+        assert_eq!(closing_allowance(8_750, 10_000), 625);
+        assert_eq!(closing_allowance(6, 6), 0);
+        assert_eq!(closing_allowance(7, 0), 0);
     }
 
     #[test]
