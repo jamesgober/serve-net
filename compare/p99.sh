@@ -100,10 +100,25 @@ sample() {
   done
   echo "$cpu $vol $inv"
 }
+# CPU ticks per thread of the given processes, as "tid:ticks" lines.
+per_thread() {
+  local p f
+  for p in "$@"; do
+    for f in /proc/"$p"/task/*/stat; do
+      [ -r "$f" ] || continue
+      awk '{print $1 ":" $14 + $15}' "$f"
+    done
+  done
+}
+# The busy threads' share of the run's CPU, largest first, in percent.
+split() { # before-file after-file
+  join -t: <(sort "$1") <(sort "$2") | awk -F: '{d = $3 - $2; if (d > 0) print d}' | sort -rn > /tmp/p99/deltas
+  awk '{t += $1; v[NR] = $1} END {for (i = 1; i <= NR; i++) printf "%s%.0f", (i > 1 ? "/" : ""), 100 * v[i] / t}' /tmp/p99/deltas
+}
 threads() { local n=0 p; for p in "$@"; do n=$((n + $(ls "/proc/$p/task" 2>/dev/null | wc -l))); done; echo "$n"; }
 TICK=$(getconf CLK_TCK)
-echo "| repeat | conns | target | requests/s | p50 | p90 | p99 | max | errors | threads | CPU us/req | vol sw/req | invol sw/req |"
-echo "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+echo "| repeat | conns | target | requests/s | p50 | p90 | p99 | max | errors | threads | CPU us/req | vol sw/req | invol sw/req | CPU split % |"
+echo "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
 for r in $(seq 1 "$REPEATS"); do
   for c in "${COUNTS[@]}"; do
     for t in "${TARGETS[@]}"; do
@@ -111,8 +126,10 @@ for r in $(seq 1 "$REPEATS"); do
       wrk -t2 -c"$c" -d2s "$url" > /dev/null 2>&1
       ps_list=$(procs "$t")
       read -r cpu0 vol0 inv0 <<< "$(sample $ps_list)"
+      per_thread $ps_list > /tmp/p99/before
       out=$(wrk -t2 -c"$c" -d"${SECS}s" --latency "$url" 2>&1)
       read -r cpu1 vol1 inv1 <<< "$(sample $ps_list)"
+      per_thread $ps_list > /tmp/p99/after
       reqs=$(echo "$out" | awk '/requests in/ {print $1}')
       rps=$(echo "$out" | awk '/^Requests\/sec/ {print $2}')
       p50=$(echo "$out" | awk '$1 == "50%" {print $2}')
@@ -124,7 +141,7 @@ for r in $(seq 1 "$REPEATS"); do
       cpu_us=$(per $((cpu1 - cpu0)) "$(awk -v t="$TICK" 'BEGIN {print 1000000 / t}')")
       vol=$(per $((vol1 - vol0)) 1)
       inv=$(per $((inv1 - inv0)) 1)
-      echo "| $r | $c | $t | $rps | $p50 | $p90 | $p99 | $max | ${errs:-0} | $(threads $ps_list) | $cpu_us | $vol | $inv |"
+      echo "| $r | $c | $t | $rps | $p50 | $p90 | $p99 | $max | ${errs:-0} | $(threads $ps_list) | $cpu_us | $vol | $inv | $(split /tmp/p99/before /tmp/p99/after) |"
     done
   done
 done
