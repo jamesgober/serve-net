@@ -381,6 +381,19 @@ pub enum ServeError {
         /// Why.
         source: net_io::NetError,
     },
+    /// On the reactor with the default connection caps, net-io's
+    /// `max_dialed` leaves fewer than 16 descriptors for client connections
+    /// under the process's limit. Dialed connections come out of the room
+    /// the default caps fill, so the server refuses to start rather than cap
+    /// its clients at almost nothing.
+    DialRoom {
+        /// The process's descriptor limit.
+        descriptors: u64,
+        /// net-io's `max_dialed`.
+        max_dialed: u32,
+        /// The descriptors left for client connections.
+        room: u32,
+    },
 }
 
 impl fmt::Display for ServeError {
@@ -417,6 +430,16 @@ impl fmt::Display for ServeError {
                     "the reload changed nothing: listener `{listener}` could not be bound: {source}"
                 )
             }
+            ServeError::DialRoom {
+                descriptors,
+                max_dialed,
+                room,
+            } => write!(
+                f,
+                "max_dialed ({max_dialed}) leaves room for {room} client connections under the \
+                 process's descriptor limit ({descriptors}), and at least 16 are needed: raise the \
+                 limit or lower max_dialed"
+            ),
         }
     }
 }
@@ -448,9 +471,10 @@ impl std::error::Error for ServeError {
             ServeError::Bind { source, .. }
             | ServeError::Start(source)
             | ServeError::ReloadBind { source, .. } => Some(source),
-            ServeError::Inherited { .. } | ServeError::HandOff { .. } | ServeError::Draining => {
-                None
-            }
+            ServeError::Inherited { .. }
+            | ServeError::HandOff { .. }
+            | ServeError::Draining
+            | ServeError::DialRoom { .. } => None,
         }
     }
 }

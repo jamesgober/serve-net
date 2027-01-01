@@ -433,6 +433,17 @@ impl Bound {
         self.addrs.iter().map(|(name, addr)| (name.as_str(), *addr))
     }
 
+    /// net-io's handle, the one [`Running::server_handle`] returns. It can
+    /// be taken before [`open`](Self::open), so a service that opens
+    /// connections to other servers (`ServerHandle::dial`) holds it before
+    /// the first request arrives. The workers run from `bind`, so a dial made
+    /// before `open` connects at once; only accepting clients waits for
+    /// `open`.
+    #[must_use]
+    pub fn server_handle(&self) -> net_io::ServerHandle {
+        self.inner.handle.clone()
+    }
+
     /// Name, address, ingress, profile, and state per listener.
     #[must_use]
     pub fn listeners(&self) -> Vec<ListenerInfo> {

@@ -475,6 +475,7 @@ impl<H: Hooks> ServerBuilder<H> {
             has_tls: c.has_tls,
             catch_panics: c.catch_panics,
             reserved_percent: c.reserved_percent,
+            dialed: max_dialed(c.transport.as_ref()),
         })
     }
 
@@ -690,7 +691,11 @@ where
         // Read once: net-io checks its hard cap against the limit at start, and
         // a reload keeps to what was checked.
         let descriptors = net_io::descriptor_limit();
-        let (soft, hard, threads) = connection_caps(&limits, &workers, descriptors);
+        let dialed = max_dialed(transport.as_ref());
+        if let Err(e) = check_dial_room(&limits, &workers, descriptors, dialed) {
+            fail!(e);
+        }
+        let (soft, hard, threads) = connection_caps(&limits, &workers, descriptors, dialed);
         // net-io numbers a listener's own workers after the shared ones, so
         // every per-worker table covers them too.
         let all_workers = listeners
@@ -1021,13 +1026,14 @@ pub(crate) fn connection_caps(
     limits: &Limits,
     workers: &Workers,
     descriptors: Option<u64>,
+    dialed: u32,
 ) -> (u32, u32, u16) {
     let blocking = workers.resolved() == DriverKind::Blocking;
     let asked = workers.blocking_threads();
     let pool = if blocking {
         u32::from(asked)
     } else {
-        reactor_room(workers.reactor_workers(), descriptors)
+        reactor_room(workers.reactor_workers(), descriptors, dialed)
     };
     let soft = limits.max_connections.unwrap_or_else(|| {
         // A small pool keeps most of its threads for clients.
@@ -1059,14 +1065,59 @@ pub(crate) fn connection_caps(
 /// The connections the reactor's default caps hold: 10,000, less where the
 /// descriptor limit would not hold them. The same room net-io 0.7 leaves for
 /// its own default: two wake descriptors per worker and 64 spare (listeners,
-/// the accept reserve, files the service opens), at least 16.
-pub(crate) fn reactor_room(workers: u16, descriptors: Option<u64>) -> u32 {
+/// the accept reserve, files the service opens), at least 16. Dialed
+/// connections (`max_dialed`) come out of the room first: net-io counts
+/// them against the same limit.
+pub(crate) fn reactor_room(workers: u16, descriptors: Option<u64>, dialed: u32) -> u32 {
     let wanted = REACTOR_CONNECTIONS;
     descriptors.map_or(wanted, |have| {
-        let spare = u64::from(workers).saturating_mul(2).saturating_add(64);
-        let room = have.saturating_sub(spare).clamp(16, u64::from(wanted));
+        let room = client_room(workers, have, dialed).clamp(16, u64::from(wanted));
         u32::try_from(room).unwrap_or(wanted)
     })
+}
+
+/// Descriptors left for client connections under `have`, after the spare
+/// `reactor_room` keeps and `dialed` dialed connections.
+fn client_room(workers: u16, have: u64, dialed: u32) -> u64 {
+    let spare = u64::from(workers).saturating_mul(2).saturating_add(64);
+    have.saturating_sub(spare).saturating_sub(u64::from(dialed))
+}
+
+/// The fewest client connections the reactor's default caps leave room for
+/// beside `max_dialed`; fewer is refused at start rather than capped.
+const MIN_CLIENT_ROOM: u64 = 16;
+
+/// Refuses a reactor whose default caps would leave `max_dialed` so little
+/// room under the descriptor limit that clients get fewer than
+/// [`MIN_CLIENT_ROOM`] connections. An explicit `max_connections` is
+/// checked by net-io against the same limit.
+pub(crate) fn check_dial_room(
+    limits: &Limits,
+    workers: &Workers,
+    descriptors: Option<u64>,
+    dialed: u32,
+) -> Result<(), ServeError> {
+    let (Some(have), true) = (descriptors, dialed > 0) else {
+        return Ok(());
+    };
+    if workers.resolved() != DriverKind::Reactor || limits.max_connections.is_some() {
+        return Ok(());
+    }
+    let room = client_room(workers.reactor_workers(), have, dialed);
+    if room < MIN_CLIENT_ROOM {
+        return Err(ServeError::DialRoom {
+            descriptors: have,
+            max_dialed: dialed,
+            room: u32::try_from(room).unwrap_or(0),
+        });
+    }
+    Ok(())
+}
+
+/// The dialed connections net-io allows at once: its `max_dialed`, 0 when
+/// the transport limits leave it unset.
+pub(crate) fn max_dialed(transport: Option<&net_io::Limits>) -> u32 {
+    transport.and_then(net_io::Limits::max_dialed).unwrap_or(0)
 }
 
 /// The soft cap left for connections without a dedicated seat.
@@ -1458,14 +1509,17 @@ mod tests {
     fn test_reactor_default_caps_fit_the_descriptor_limit() {
         let limits = Limits::new();
         let reactor = Workers::reactor(8);
-        assert_eq!(connection_caps(&limits, &reactor, None), (8_750, 10_000, 8));
         assert_eq!(
-            connection_caps(&limits, &reactor, Some(1 << 20)),
+            connection_caps(&limits, &reactor, None, 0),
+            (8_750, 10_000, 8)
+        );
+        assert_eq!(
+            connection_caps(&limits, &reactor, Some(1 << 20), 0),
             (8_750, 10_000, 8)
         );
         // A stock macOS: 256 descriptors, less 2 per worker and 64 spare.
         for (have, want) in [(256, (154, 176)), (1_024, (826, 944)), (50, (12, 16))] {
-            let (soft, hard, _) = connection_caps(&limits, &reactor, Some(have));
+            let (soft, hard, _) = connection_caps(&limits, &reactor, Some(have), 0);
             assert_eq!((soft, hard), want, "{have} descriptors");
             assert!(soft < hard, "the busy refusal comes before net-io's");
             if have >= 256 {
@@ -1478,6 +1532,49 @@ mod tests {
         }
     }
 
+    /// Dialed connections come out of the reactor's default room, and
+    /// net-io accepts the caps with `max_dialed` counted; one that leaves
+    /// clients fewer than 16 descriptors is refused with every number.
+    #[test]
+    fn test_max_dialed_comes_out_of_the_default_room() {
+        let limits = Limits::new();
+        let reactor = Workers::reactor(8);
+        let (_, hard, _) = connection_caps(&limits, &reactor, Some(256), 0);
+        let (soft, dialed_hard, _) = connection_caps(&limits, &reactor, Some(256), 64);
+        assert_eq!(dialed_hard, hard - 64);
+        assert!(soft < dialed_hard);
+        let net = net_io::Limits::builder()
+            .max_connections(dialed_hard)
+            .max_dialed(64)
+            .build()
+            .unwrap();
+        assert!(net.validate(8, Some(256)).is_ok());
+        // Nothing changes without a descriptor limit, or without dials.
+        assert_eq!(
+            connection_caps(&limits, &reactor, None, 64),
+            connection_caps(&limits, &reactor, None, 0)
+        );
+        assert!(check_dial_room(&limits, &reactor, Some(256), 0).is_ok());
+        assert!(check_dial_room(&limits, &reactor, Some(256), 160).is_ok());
+        // 256 less 80 spare less 250 dialed: no room for clients.
+        match check_dial_room(&limits, &reactor, Some(256), 250) {
+            Err(ServeError::DialRoom {
+                descriptors: 256,
+                max_dialed: 250,
+                room: 0,
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        let text = check_dial_room(&limits, &reactor, Some(256), 250)
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("250") && text.contains("256"), "{text}");
+        // An explicit cap and the blocking pool are net-io's to check.
+        let asked = Limits::new().max_connections(100);
+        assert!(check_dial_room(&asked, &reactor, Some(256), 250).is_ok());
+        assert!(check_dial_room(&limits, &Workers::blocking(8), Some(256), 250).is_ok());
+    }
+
     /// An explicit cap, and the blocking pool, do not move with the limit:
     /// an explicit cap the descriptors cannot hold is refused at start.
     #[test]
@@ -1485,14 +1582,14 @@ mod tests {
         let asked = Limits::new().max_connections(500);
         let reactor = Workers::reactor(8);
         assert_eq!(
-            connection_caps(&asked, &reactor, Some(256)),
-            connection_caps(&asked, &reactor, None)
+            connection_caps(&asked, &reactor, Some(256), 0),
+            connection_caps(&asked, &reactor, None, 0)
         );
-        assert_eq!(connection_caps(&asked, &reactor, None).1, 562);
+        assert_eq!(connection_caps(&asked, &reactor, None, 0).1, 562);
         let pool = Workers::blocking(256);
         assert_eq!(
-            connection_caps(&Limits::new(), &pool, Some(256)),
-            connection_caps(&Limits::new(), &pool, None)
+            connection_caps(&Limits::new(), &pool, Some(256), 0),
+            connection_caps(&Limits::new(), &pool, None, 0)
         );
     }
 
@@ -1502,28 +1599,28 @@ mod tests {
     fn test_blocking_soft_cap_is_three_quarters_of_the_pool() {
         let none = Limits::new();
         assert_eq!(
-            connection_caps(&none, &Workers::blocking(256), None),
+            connection_caps(&none, &Workers::blocking(256), None, 0),
             (192, 256, 256)
         );
         assert_eq!(
-            connection_caps(&none, &Workers::blocking(32), None),
+            connection_caps(&none, &Workers::blocking(32), None, 0),
             (24, 40, 40)
         );
         let asked = Limits::new().max_connections(1_000);
         assert_eq!(
-            connection_caps(&asked, &Workers::blocking(256), None),
+            connection_caps(&asked, &Workers::blocking(256), None, 0),
             (1_000, 1_334, 1_334)
         );
         // An explicit headroom is kept, as before.
         let explicit = Limits::new().hard_cap_headroom(32);
         assert_eq!(
-            connection_caps(&explicit, &Workers::blocking(256), None),
+            connection_caps(&explicit, &Workers::blocking(256), None, 0),
             (224, 256, 256)
         );
         for (soft, _, threads) in [
-            connection_caps(&none, &Workers::blocking(256), None),
-            connection_caps(&none, &Workers::blocking(1_000), None),
-            connection_caps(&asked, &Workers::blocking(16), None),
+            connection_caps(&none, &Workers::blocking(256), None, 0),
+            connection_caps(&none, &Workers::blocking(1_000), None, 0),
+            connection_caps(&asked, &Workers::blocking(16), None, 0),
         ] {
             assert!(
                 f64::from(soft) / f64::from(threads) <= 0.75,

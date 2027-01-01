@@ -13,6 +13,27 @@
 
 ---
 
+## [0.12.11] - 2027-01-01
+
+### Added
+- `Bound::server_handle` returns net-io's handle before `open`, so a service
+  that opens connections to other servers holds it before the first request.
+  The workers already run then, so a dial made before `open` connects at
+  once.
+- `ServeError::DialRoom`: on the reactor with the default connection caps,
+  a `max_dialed` that leaves fewer than 16 of the process's descriptors for
+  client connections stops the server from starting, naming the limit,
+  `max_dialed`, and the room left.
+- The API documents connections a service dials through net-io: how to
+  dial on the service's own worker, and which limits, counters, caps and
+  gate checks apply to them.
+
+### Changed
+- Requires net-io 0.8.18.
+- On the reactor with the default connection caps, net-io's `max_dialed`
+  comes out of the room those caps fill under the descriptor limit. Before,
+  setting it on a low limit stopped the server from starting.
+
 ## [0.12.10] - 2027-01-01
 
 ### Added
@@ -1184,7 +1205,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.10...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.11...HEAD
+[0.12.11]: https://github.com/jamesgober/serve-net/compare/v0.12.10...v0.12.11
 [0.12.10]: https://github.com/jamesgober/serve-net/compare/v0.12.9...v0.12.10
 [0.12.9]: https://github.com/jamesgober/serve-net/compare/v0.12.8...v0.12.9
 [0.12.8]: https://github.com/jamesgober/serve-net/compare/v0.12.7...v0.12.8
