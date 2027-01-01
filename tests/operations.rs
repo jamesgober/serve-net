@@ -17,12 +17,26 @@ use serve_net::{
 
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
 
+/// Sends `request` and reads until the server closes (5 s at most). An I/O
+/// error is printed with its OS code, so a failed check shows whether the
+/// server answered, refused, or the client's socket failed.
 fn ask(addr: SocketAddr, request: &[u8]) -> String {
-    let mut s = TcpStream::connect(addr).unwrap();
+    let started = Instant::now();
+    let mut s = TcpStream::connect(addr)
+        .unwrap_or_else(|e| panic!("connect to {addr}: {e} (os {:?})", e.raw_os_error()));
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    s.write_all(request).unwrap();
+    s.write_all(request)
+        .unwrap_or_else(|e| panic!("write to {addr}: {e} (os {:?})", e.raw_os_error()));
     let mut got = String::new();
-    let _ = s.read_to_string(&mut got);
+    if let Err(e) = s.read_to_string(&mut got) {
+        eprintln!(
+            "ask {addr}: read failed after {:?} with {} bytes: {e} (kind {:?}, os {:?})",
+            started.elapsed(),
+            got.len(),
+            e.kind(),
+            e.raw_os_error()
+        );
+    }
     got
 }
 
@@ -733,7 +747,11 @@ fn test_health_reports_one_stalled_worker_under_load() {
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    assert!(ask(addr, GET).starts_with("HTTP/1.1 200"));
+                    let got = ask(addr, GET);
+                    assert!(
+                        got.starts_with("HTTP/1.1 200"),
+                        "a load request got {got:?}"
+                    );
                 }
             })
         })
@@ -772,7 +790,11 @@ fn test_health_reports_one_stalled_worker_under_load() {
     );
 
     release.send(()).unwrap();
-    assert!(stalled.join().unwrap().starts_with("HTTP/1.1 200"));
+    let got = stalled.join().unwrap();
+    assert!(
+        got.starts_with("HTTP/1.1 200"),
+        "the stalled request got {got:?}"
+    );
     let deadline = Instant::now() + Duration::from_secs(5);
     while server.health() != Health::Ok {
         assert!(Instant::now() < deadline, "{:?}", server.health());
