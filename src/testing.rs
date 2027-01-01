@@ -120,7 +120,7 @@ impl<'a> TestRequest<'a> {
         for _ in 0..10_000 {
             match step {
                 Step::Close | Step::Abort => break,
-                Step::Write => step = conn.on_writable(&mut io),
+                Step::Write | Step::Yield => step = conn.on_writable(&mut io),
                 Step::Park { until } => {
                     let wake = if conn.awaits_reply() {
                         io.wait_wake(until)
@@ -312,7 +312,7 @@ impl<S: HttpService> TestConnection<S> {
                     self.open = false;
                     self.conn.on_close(crate::net::CloseReason::Shutdown);
                 }
-                Step::Write => step = self.conn.on_writable(&mut self.io),
+                Step::Write | Step::Yield => step = self.conn.on_writable(&mut self.io),
                 Step::Park { until } => match if self.conn.awaits_reply() {
                     self.io.wait_wake(until)
                 } else {

@@ -11,6 +11,14 @@
 
 ## [Unreleased]
 
+### Changed
+- Requires net-io 0.8.15.
+- Pieces of a streamed request body count against
+  `Limits::max_pipelined_per_wake` like requests. After that many pieces in
+  one turn the connection gives its worker to other connections, then goes on
+  with the input it already has. A client that streams a body in many small
+  chunks no longer keeps a reactor worker for a whole receive buffer of them.
+
 ---
 
 ## [0.12.9] - 2027-01-01

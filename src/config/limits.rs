@@ -129,7 +129,9 @@ impl Limits {
         self
     }
 
-    /// Requests processed per input event on one connection. Default 16.
+    /// Requests, and pieces of a streamed request body, processed per input
+    /// event on one connection before other connections on the worker get a
+    /// turn. Default 16.
     #[must_use]
     pub const fn max_pipelined_per_wake(mut self, n: u16) -> Self {
         self.max_pipelined_per_wake = n;

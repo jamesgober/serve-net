@@ -52,6 +52,10 @@ pub(crate) enum Step {
     Read,
     /// Flush pending output, then call `on_writable`.
     Write,
+    /// Flush pending output, then give the worker back: `on_writable` runs
+    /// at the worker's next pass, after other connections had their turn
+    /// (net-io 0.8.15).
+    Yield,
     /// No reads until a wake or the deadline.
     Park { until: Instant },
     /// Flush, then close gracefully.
@@ -1468,6 +1472,18 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                             // transport flushes and calls `on_writable`, which
                             // continues with input already inside the engine.
                             return (consumed, Step::Write);
+                        }
+                    }
+                    Step::Read if self.state == State::ReadBody && self.body_open => {
+                        // A piece of a streamed body was taken and the next is
+                        // to be read: pieces count with requests. A piece
+                        // leaves nothing to send, so `Write` would come back
+                        // at once; `Yield` gives the worker to other
+                        // connections for a pass, and `on_writable` goes on
+                        // with input already inside the engine (D-176).
+                        served += 1;
+                        if served >= max {
+                            return (consumed, Step::Yield);
                         }
                     }
                     Step::Read => {}
