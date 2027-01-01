@@ -16,10 +16,42 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
+  # Decides whether the change can affect a build: one that touches only
+  # dev/ and Markdown files (nothing compiles or reads them) skips every
+  # step below. Every job still runs and reports under its own name, so a
+  # skipped check reads as passed; the Mac and Windows jobs run on Ubuntu
+  # then and hold no Mac or Windows runner.
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.decide.outputs.code }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Decide
+        id: decide
+        shell: bash
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          code=true
+          if [ -n "$BASE" ] && ! [[ "$BASE" =~ ^0+$ ]] && files=$(git diff --name-only "$BASE...$HEAD"); then
+            printf '%s\n' "$files"
+            if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -Ev '^dev/|\.md$' >/dev/null; then
+              code=false
+            fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   test:
+    needs: changes
     name: Test (${{ matrix.os }} / ${{ matrix.rust }})
     timeout-minutes: 30
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ needs.changes.outputs.code == 'true' && matrix.os || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -27,92 +59,124 @@ jobs:
         rust: [stable, "1.85"]
     steps:
       - uses: actions/checkout@v5
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: dtolnay/rust-toolchain@master
+        if: ${{ needs.changes.outputs.code == 'true' }}
         with:
           toolchain: ${{ matrix.rust }}
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - name: Format
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo fmt --all -- --check
       - name: Clippy (default features)
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo clippy --all-targets -- -D warnings
       - name: Clippy (all features)
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Clippy (no default features)
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo clippy --all-targets --no-default-features -- -D warnings
       - name: Test (default features)
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo test
       - name: Test (all features)
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo test --all-features
       - name: Test (no default features)
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo test --no-default-features
       - name: Test (blocking driver)
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo test --all-features
         env:
           RUSTFLAGS: "--cfg serve_net_blocking_tests"
       - name: Build examples
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo build --examples
       - name: Doc (all features)
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: "-D warnings"
 
   idle:
+    needs: changes
     name: 10,000 idle connections (${{ matrix.os }})
     timeout-minutes: 30
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ needs.changes.outputs.code == 'true' && matrix.os || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v5
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: Swatinem/rust-cache@v2
+        if: ${{ needs.changes.outputs.code == 'true' }}
       # The test is client and server in one process: 20,000 descriptors.
       - name: Raise the descriptor limit
-        if: runner.os == 'macOS'
+        if: ${{ needs.changes.outputs.code == 'true' && runner.os == 'macOS' }}
         run: sudo sysctl -w kern.maxfiles=65536 kern.maxfilesperproc=65536
       - name: Hold them
+        if: ${{ needs.changes.outputs.code == 'true' }}
         shell: bash
         run: |
           ulimit -n 30000 || ulimit -n "$(ulimit -Hn)" || true
           cargo test --all-features --test idle -- --ignored --nocapture
 
   security:
+    needs: changes
     name: Security (audit + deny)
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: Swatinem/rust-cache@v2
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - name: Install cargo-audit and cargo-deny
+        if: ${{ needs.changes.outputs.code == 'true' }}
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit,cargo-deny
       - name: Generate lockfile
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo generate-lockfile
       - name: Audit
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo audit
       - name: Deny
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo deny check
 
   fuzz:
+    needs: changes
     name: Fuzz smoke (nightly)
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: dtolnay/rust-toolchain@nightly
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: Swatinem/rust-cache@v2
+        if: ${{ needs.changes.outputs.code == 'true' }}
         with:
           workspaces: fuzz
       - name: Install cargo-fuzz
+        if: ${{ needs.changes.outputs.code == 'true' }}
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
       - name: Run each target for 30 s (corpus outside the repository)
+        if: ${{ needs.changes.outputs.code == 'true' }}
         working-directory: fuzz
         run: |
           for t in forwarded_xff forwarded_rfc7239 forwarded_proto_host conn_sim config; do
@@ -123,17 +187,23 @@ jobs:
           done
 
   interop:
+    needs: changes
     name: Interop (nginx, Apache, HAProxy)
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: Swatinem/rust-cache@v2
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - name: Real front ends against the interop example
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: bash .github/interop/run.sh
 
   loom:
+    needs: changes
     name: Loom models
     timeout-minutes: 30
     runs-on: ubuntu-latest
@@ -142,18 +212,27 @@ jobs:
       LOOM_MAX_PREEMPTIONS: "3"
     steps:
       - uses: actions/checkout@v5
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: Swatinem/rust-cache@v2
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - name: Run the loom models
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: cargo test --lib --release --all-features loom_tests
 
   systemd:
+    needs: changes
     name: systemd (notify-reload, watchdog)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - uses: Swatinem/rust-cache@v2
+        if: ${{ needs.changes.outputs.code == 'true' }}
       - name: Ten reloads under load as a real unit
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: bash .github/systemd/run.sh
