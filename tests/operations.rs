@@ -742,16 +742,18 @@ fn test_health_reports_one_stalled_worker_under_load() {
         .unwrap();
     let addr = server.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
+    // What a load request got instead of a 200, checked at the end with the
+    // server's counters beside it.
+    let wrong = Arc::new(Mutex::new(Vec::<String>::new()));
     let load: Vec<_> = (0..3)
         .map(|_| {
-            let stop = Arc::clone(&stop);
+            let (stop, wrong) = (Arc::clone(&stop), Arc::clone(&wrong));
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     let got = ask(addr, GET);
-                    assert!(
-                        got.starts_with("HTTP/1.1 200"),
-                        "a load request got {got:?}"
-                    );
+                    if !got.starts_with("HTTP/1.1 200") {
+                        wrong.lock().unwrap().push(got);
+                    }
                 }
             })
         })
@@ -804,5 +806,17 @@ fn test_health_reports_one_stalled_worker_under_load() {
     for l in load {
         l.join().unwrap();
     }
+    let wrong = wrong.lock().unwrap();
+    let stats = server.stats();
+    assert!(
+        wrong.is_empty(),
+        "{} load requests got no 200: {:?}; shed {}, of them silent {}, busy refusals {}, transport {:?}",
+        wrong.len(),
+        *wrong,
+        stats.shed,
+        stats.shed_silent,
+        stats.refused_for(serve_net::engine::RefusalKind::Busy),
+        stats.transport
+    );
     let _ = server.drain(Duration::from_secs(1));
 }
