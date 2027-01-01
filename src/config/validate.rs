@@ -28,6 +28,9 @@ pub(crate) struct Draft<'a> {
     pub(crate) has_tls: bool,
     pub(crate) catch_panics: bool,
     pub(crate) reserved_percent: u32,
+    /// net-io's `max_dialed`: dialed connections come out of the default
+    /// caps' room.
+    pub(crate) dialed: u32,
 }
 
 /// Errors and warnings found.
@@ -704,7 +707,7 @@ fn reserves(d: &Draft<'_>, f: &mut Findings) {
         .map(u32::from)
         .sum();
     let (soft, _, _) =
-        crate::server::connection_caps(d.limits, d.workers, net_io::descriptor_limit());
+        crate::server::connection_caps(d.limits, d.workers, net_io::descriptor_limit(), d.dialed);
     let others = d.profiles.iter().any(|p| p.budget.dedicated.is_none());
     if kept > soft || (kept == soft && others) {
         f.error(
@@ -754,6 +757,7 @@ mod tests {
             has_tls: false,
             catch_panics: false,
             reserved_percent: 0,
+            dialed: 0,
         })
     }
 
@@ -787,6 +791,7 @@ mod tests {
                 has_tls: false,
                 catch_panics: false,
                 reserved_percent: 0,
+                dialed: 0,
             });
             rules(&f)
         };
@@ -809,6 +814,7 @@ mod tests {
                 has_tls: false,
                 catch_panics: false,
                 reserved_percent,
+                dialed: 0,
             });
             rules(&f)
         };
@@ -1043,6 +1049,7 @@ mod tests {
                 has_tls: false,
                 catch_panics: false,
                 reserved_percent: 0,
+                dialed: 0,
             })
         };
         let f = d(Limits::new()
@@ -1083,6 +1090,7 @@ mod tests {
             has_tls: false,
             catch_panics: false,
             reserved_percent: 0,
+            dialed: 0,
         });
         let r = rules(&f);
         assert!(r.contains(&RuleId::DeadlineOrder));
@@ -1116,6 +1124,7 @@ mod tests {
             has_tls: false,
             catch_panics: false,
             reserved_percent: 0,
+            dialed: 0,
         });
         assert!(
             f.warnings

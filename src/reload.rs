@@ -157,9 +157,15 @@ impl Reloader {
             has_tls: self.has_tls,
             catch_panics: false,
             reserved_percent: 0,
+            dialed: crate::server::max_dialed(self.transport.as_ref()),
         });
         let mut errors = findings.errors;
-        let (soft, hard, threads) = connection_caps(&limits, &workers, self.descriptors);
+        let (soft, hard, threads) = connection_caps(
+            &limits,
+            &workers,
+            self.descriptors,
+            crate::server::max_dialed(self.transport.as_ref()),
+        );
         if workers != self.workers || threads > self.threads {
             errors.push(error(
                 RuleId::ReloadWorkers,
