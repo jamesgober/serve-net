@@ -31,7 +31,7 @@ jobs:
         working-directory: compare
         run: cargo build --release
       - name: Run
-        run: bash compare/p99.sh 10 3 16 64 256 | tee "$RUNNER_TEMP/p99.md"
+        run: bash compare/p99.sh 10 2 16 64 | tee "$RUNNER_TEMP/p99.md"
       - name: Summary
         if: always()
         run: cat "$RUNNER_TEMP/p99.md" >> "$GITHUB_STEP_SUMMARY"
