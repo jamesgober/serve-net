@@ -729,7 +729,12 @@ fn test_health_reports_one_stalled_worker_under_load() {
     let (entered_tx, released) = (Mutex::new(entered_tx), Mutex::new(released));
     let server = Server::builder()
         .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
-        .workers(serve_net::Workers::blocking(8))
+        // The blocking pool's soft cap is three quarters of it, and a load
+        // client's previous connection holds its seat until its close is
+        // done, so 3 reconnecting clients and the stalled one can hold 7
+        // seats at once: 8 threads (cap 6) met a busy 503 one run in a few
+        // hundred on Windows; 16 (cap 12) leave room.
+        .workers(serve_net::Workers::blocking(16))
         .serve(serve_net::handler(move |req, reply| {
             if req.path() == "/stall" {
                 entered_tx.lock().unwrap().send(()).unwrap();
