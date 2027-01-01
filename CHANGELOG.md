@@ -23,7 +23,9 @@
   is noticed at once on both drivers: `ReplyToken::is_cancelled` turns true
   and the reply is dropped, where before it was noticed only at the reply's
   deadline. A client that sends a FIN still gets its reply: it may have
-  closed only its sending side and be waiting for the answer.
+  closed only its sending side and be waiting for the answer. A client that
+  closes its socket the ordinary way sends a FIN too, so it is still noticed
+  only when its reply is written or at the reply's deadline.
 
 ---
 
