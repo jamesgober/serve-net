@@ -1147,6 +1147,33 @@ fn test_a_stale_wake_that_replaced_the_real_one_still_delivers_the_reply() {
     );
 }
 
+#[test]
+fn test_an_end_of_stream_while_parked_keeps_the_reply() {
+    // A FIN says the peer sends nothing more: the deferred reply is still
+    // written, then the connection closes (D-173, D-175).
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let (mut c, mut io) = conn(Keep(Arc::clone(&kept)), Profile::new(ProfileId(0)));
+    c.on_open(&mut io, false);
+    let step = c.on_data(&mut io, GET).1;
+    let Step::Park { until } = step else {
+        panic!("the request waits: {step:?}");
+    };
+    assert_eq!(c.on_peer_closed(&mut io), Step::Park { until });
+    let token = kept.lock().unwrap().remove(0);
+    assert!(!token.is_cancelled(), "a FIN does not cancel");
+    assert!(token.complete().is_ok());
+    let (t, v) = io.take_wake().expect("the completion posted a wake");
+    let mut step = c.on_wake(&mut io, t, v);
+    for _ in 0..20 {
+        if step != Step::Write {
+            break;
+        }
+        step = c.on_writable(&mut io);
+    }
+    assert_eq!(step, Step::Close);
+    assert_eq!(replies(&io.written).len(), 1);
+}
+
 /// Takes each piece through a token completed inside `call`.
 struct PieceCount(Arc<AtomicU32>);
 

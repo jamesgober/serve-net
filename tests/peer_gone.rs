@@ -1,8 +1,7 @@
-//! A client that leaves while its reply is deferred: its token reads as
-//! cancelled soon after, so queued work for it can be skipped.
-//!
-//! Ignored until net-io reports a peer's close during a park (D-173): today
-//! both drivers notice it only at the reply's deadline.
+//! A client that resets its connection while its reply is deferred: its
+//! token reads as cancelled soon after, so queued work for it can be skipped.
+//! A FIN is not a reset: the client sends nothing more and may still wait for
+//! its answer, so the reply is kept (D-173, D-175).
 
 #![cfg(feature = "http1")]
 
@@ -25,7 +24,17 @@ impl HttpService for Defer {
     }
 }
 
-fn left_while_parked(workers: Workers) -> Duration {
+/// How the client ends its side while its reply is deferred.
+#[derive(Clone, Copy)]
+enum Leave {
+    /// A reset.
+    Reset,
+    /// A FIN: the socket is closed the ordinary way.
+    Fin,
+}
+
+/// How long after the client left its token read as cancelled (3 s at most).
+fn left_while_parked(workers: Workers, leave: Leave) -> Duration {
     let tokens = Arc::new(Mutex::new(Vec::new()));
     let server = Server::builder()
         .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
@@ -33,14 +42,17 @@ fn left_while_parked(workers: Workers) -> Duration {
         .serve(Defer(Arc::clone(&tokens)))
         .unwrap();
     let addr = server.local_addr().unwrap();
-    let mut s = TcpStream::connect(addr).unwrap();
-    s.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    let mut s = net_io::connect(addr).unwrap();
+    s.send_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
     let wait = Instant::now();
     while tokens.lock().unwrap().is_empty() {
         assert!(wait.elapsed() < Duration::from_secs(10), "never deferred");
         std::thread::sleep(Duration::from_millis(2));
     }
-    drop(s);
+    match leave {
+        Leave::Reset => s.abort(),
+        Leave::Fin => drop(s),
+    }
     let left = Instant::now();
     while !tokens.lock().unwrap()[0].is_cancelled() {
         if left.elapsed() > Duration::from_secs(3) {
@@ -54,9 +66,8 @@ fn left_while_parked(workers: Workers) -> Duration {
 }
 
 #[test]
-#[ignore = "net-io 0.8 does not report a peer's close during a park (D-173)"]
-fn test_peer_gone_while_parked_reactor() {
-    let took = left_while_parked(Workers::reactor(1));
+fn test_peer_reset_while_parked_reactor() {
+    let took = left_while_parked(Workers::reactor(1), Leave::Reset);
     assert!(
         took < Duration::from_secs(1),
         "reactor: still not cancelled after {took:?}"
@@ -64,12 +75,29 @@ fn test_peer_gone_while_parked_reactor() {
 }
 
 #[test]
-#[ignore = "net-io 0.8 does not report a peer's close during a park (D-173)"]
-fn test_peer_gone_while_parked_blocking() {
-    let took = left_while_parked(Workers::blocking(4));
+fn test_peer_reset_while_parked_blocking() {
+    let took = left_while_parked(Workers::blocking(4), Leave::Reset);
     assert!(
         took < Duration::from_secs(1),
         "blocking: still not cancelled after {took:?}"
+    );
+}
+
+#[test]
+fn test_fin_while_parked_keeps_the_reply_reactor() {
+    let took = left_while_parked(Workers::reactor(1), Leave::Fin);
+    assert!(
+        took >= Duration::from_secs(3),
+        "reactor: a FIN cancelled the reply after {took:?}"
+    );
+}
+
+#[test]
+fn test_fin_while_parked_keeps_the_reply_blocking() {
+    let took = left_while_parked(Workers::blocking(4), Leave::Fin);
+    assert!(
+        took >= Duration::from_secs(3),
+        "blocking: a FIN cancelled the reply after {took:?}"
     );
 }
 

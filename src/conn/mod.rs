@@ -821,13 +821,16 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
 
     /// The peer closed its sending side; replies still go out.
     pub(crate) fn on_peer_closed<I: Io>(&mut self, io: &mut I) -> Step {
-        if matches!(self.state, State::Parked { .. }) {
-            // Nobody will read the reply: cancel it and close.
-            self.cancel_deferred();
-            self.finish_request(RequestEnd::PeerGone);
-            self.end
-                .get_or_insert(EndReason::Transport(CloseReason::PeerClosed));
-            return Step::Close;
+        if let State::Parked { until, .. } = self.state {
+            // net-io reads nothing during a park, so the end of stream comes
+            // here only after the park. Should it come during one, a FIN still
+            // means "sends nothing more", not "left": the reply is kept,
+            // written when it comes, and the connection closes after it. Only
+            // a reset, a failed write, the deadline, or a stop cancels
+            // (D-173, D-175).
+            engine!(self).feed_eof();
+            self.closing_after_write = true;
+            return Step::Park { until };
         }
         if self.state == State::Upgraded {
             return self.upgraded_peer_closed(io);
