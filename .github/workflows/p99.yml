@@ -1,0 +1,42 @@
+name: P99 tail
+
+# Tail latency of a fixed page: nginx, net-io alone, and serve-net, with 2
+# and 4 workers each, in one job on one runner, so every target meets the same
+# machine. Runs on a push to a perf/p99 branch only.
+on:
+  push:
+    branches: ["perf/p99**"]
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  p99:
+    name: P99 tail (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compare
+      - name: nginx and wrk
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx wrk
+          sudo systemctl stop nginx || true
+      - name: Build
+        working-directory: compare
+        run: cargo build --release
+      - name: Run
+        run: bash compare/p99.sh 10 2 16 64 | tee "$RUNNER_TEMP/p99.md"
+      - name: Summary
+        if: always()
+        run: cat "$RUNNER_TEMP/p99.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p99
+          path: ${{ runner.temp }}/p99.md
