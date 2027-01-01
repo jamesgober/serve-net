@@ -11,6 +11,15 @@
 
 ## [Unreleased]
 
+---
+
+## [0.12.10] - 2027-01-01
+
+### Added
+- `Stats::closes_kept_seats` counts closes that found the closing allowance
+  full and kept their seats. When it grows under load, raise
+  `Limits::hard_cap_headroom`.
+
 ### Changed
 - Requires net-io 0.8.17.
 - Pieces of a streamed request body count against
@@ -27,9 +36,6 @@
   request are refused as busy far less often, and only when more closes are
   waiting for their clients than the allowance holds. A client still reading
   its answer keeps its seat.
-- `Stats::closes_kept_seats` counts closes that found the closing allowance
-  full and kept their seats. When it grows under load, raise
-  `Limits::hard_cap_headroom`.
 - `Envelope::worker` documents that it is net-io's own worker id.
 
 ---
@@ -1178,7 +1184,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.9...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.10...HEAD
+[0.12.10]: https://github.com/jamesgober/serve-net/compare/v0.12.9...v0.12.10
 [0.12.9]: https://github.com/jamesgober/serve-net/compare/v0.12.8...v0.12.9
 [0.12.8]: https://github.com/jamesgober/serve-net/compare/v0.12.7...v0.12.8
 [0.12.7]: https://github.com/jamesgober/serve-net/compare/v0.12.6...v0.12.7

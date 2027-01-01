@@ -205,6 +205,7 @@ net-io 0.8 and ws-net 0.10, both re-exported, so a minor version; the beta moves
 - [x] 0.12.0 (2026-12-10): serve-net's own work per request about 119 ns against NFR-1's 150 ns (D-154); an idle connection drops its engine, 528 bytes less per idle connection (D-155); the beta moves to 0.13.0 (D-156).
 
 ## v0.12.x - Patches
+- [x] 0.12.10 (2027-01-01): net-io 0.8.17; a close after a full answer gives its seats back as it begins and holds a place in a closing allowance of half the headroom, past which closes keep their seats and `Stats::closes_kept_seats` counts them (D-178, D-180); `Envelope::worker` is net-io's worker id (D-179); streamed body pieces count against `max_pipelined_per_wake` (D-176).
 - [x] 0.12.9 (2027-01-01): net-io 0.8.14; an HTTP/1.1 client that resets while its reply is deferred cancels the reply at once on both drivers, and a FIN keeps it (D-175).
 - [x] 0.12.8 (2026-12-31): a deferred reply completed before `call` returns is taken in the worker's request loop, at constant stack, and counts against `max_pipelined_per_wake`; a late wake no longer strands a reply (D-174).
 - [x] 0.12.7 (2026-12-11): `InFlightCap` borrows from a shared rest once a worker's half of a profile cap is full, and a cap under 64 per worker uses one shared counter, so nothing is refused under the cap's rate (D-170).
