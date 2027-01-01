@@ -97,6 +97,18 @@ impl Over {
     }
 }
 
+/// What [`Seat::close_early`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Early {
+    /// The seats went back; a place in the closing allowance is held.
+    Moved,
+    /// The allowance was full: the seats stay until the close ends.
+    Full,
+    /// Nothing to move: the seat never spoke, or already moved, was shed,
+    /// or was released.
+    Stays,
+}
+
 /// A connection's seats under the pool (global or a profile's dedicated
 /// seats), listener, and profile caps. Shared between the connection and,
 /// while it is quiet, the shedding list; exactly one of them gives the seats
@@ -202,14 +214,18 @@ impl Seat {
 
     /// The connection answered in full and its close begins: gives the seats
     /// back now and takes a place in the closing allowance, which `release`
-    /// gives back. `false`, with nothing changed, when the allowance is full,
-    /// the seat never spoke, or it already moved, was shed, or was released.
-    pub(crate) fn close_early(&self) -> bool {
+    /// gives back. Nothing changes when the allowance is full (`Full`), or
+    /// when the seat never spoke or already moved, was shed, or was released
+    /// (`Stays`).
+    pub(crate) fn close_early(&self) -> Early {
         let Some(allowance) = &self.closing else {
-            return false;
+            return Early::Stays;
         };
+        if self.state.load(Ordering::Acquire) != SPOKE {
+            return Early::Stays;
+        }
         if !allowance.try_take() {
-            return false;
+            return Early::Full;
         }
         match self
             .state
@@ -217,11 +233,11 @@ impl Seat {
         {
             Ok(_) => {
                 self.give_back();
-                true
+                Early::Moved
             }
             Err(_) => {
                 allowance.give_back();
-                false
+                Early::Stays
             }
         }
     }
@@ -657,7 +673,7 @@ mod tests {
         let profile = Cap::new(Some(10));
         let allowance = Cap::new(Some(2));
         let s = spoken(&c, &profile, &allowance, 1);
-        assert!(s.close_early());
+        assert_eq!(s.close_early(), Early::Moved);
         assert_eq!(
             (
                 c.global.open(),
@@ -678,22 +694,22 @@ mod tests {
         let allowance = Cap::new(Some(4));
         // Twice at the close, then the close itself, twice.
         let s = spoken(&c, &profile, &allowance, 1);
-        assert!(s.close_early());
-        assert!(!s.close_early());
+        assert_eq!(s.close_early(), Early::Moved);
+        assert_eq!(s.close_early(), Early::Stays);
         assert!(!s.release());
         assert!(!s.release());
         all_zero(&c, &profile, &allowance);
         // Killed during the linger: `on_close` and then the guard's drop.
         let s = spoken(&c, &profile, &allowance, 2);
-        assert!(s.close_early());
+        assert_eq!(s.close_early(), Early::Moved);
         drop(SeatGuard(Arc::clone(&s)));
-        assert!(!s.close_early());
+        assert_eq!(s.close_early(), Early::Stays);
         assert!(!s.release());
         all_zero(&c, &profile, &allowance);
         // Released first: the move at close changes nothing.
         let s = spoken(&c, &profile, &allowance, 3);
         assert!(!s.release());
-        assert!(!s.close_early());
+        assert_eq!(s.close_early(), Early::Stays);
         all_zero(&c, &profile, &allowance);
     }
 
@@ -704,11 +720,23 @@ mod tests {
         let allowance = Cap::new(Some(1));
         let first = spoken(&c, &profile, &allowance, 1);
         let second = spoken(&c, &profile, &allowance, 2);
-        assert!(first.close_early());
-        assert!(!second.close_early());
+        assert_eq!(first.close_early(), Early::Moved);
+        assert_eq!(second.close_early(), Early::Full);
         assert_eq!((c.global.open(), allowance.open()), (1, 1));
         assert!(!second.release());
         assert!(!first.release());
+        all_zero(&c, &profile, &allowance);
+    }
+
+    #[test]
+    fn test_seat_an_allowance_of_zero_is_always_full() {
+        let c = caps(10);
+        let profile = Cap::new(Some(10));
+        let allowance = Cap::new(Some(0));
+        let s = spoken(&c, &profile, &allowance, 1);
+        assert_eq!(s.close_early(), Early::Full);
+        assert_eq!((c.global.open(), allowance.open()), (1, 0));
+        assert!(!s.release());
         all_zero(&c, &profile, &allowance);
     }
 
@@ -730,7 +758,7 @@ mod tests {
             t0,
             Some(GRACE),
         );
-        assert!(!quiet.close_early());
+        assert_eq!(quiet.close_early(), Early::Stays);
         assert_eq!(allowance.open(), 0);
         // Shed: its seats went back with the shed.
         q.register(0, &quiet);
@@ -747,14 +775,14 @@ mod tests {
         );
         let shed = q.shed_with(&next, over, later, |_| {});
         assert!(shed);
-        assert!(!quiet.close_early());
+        assert_eq!(quiet.close_early(), Early::Stays);
         assert!(quiet.release());
         assert!(next.speak());
         assert!(!next.release());
         all_zero(&c, &profile, &allowance);
         // No allowance configured (a seat taken without one).
         let (none, _) = Seat::take(&c.global, None, &c.a, None, None, id(3), t0, None);
-        assert!(!none.close_early());
+        assert_eq!(none.close_early(), Early::Stays);
         assert!(!none.release());
         assert_eq!(c.global.open(), 0);
     }

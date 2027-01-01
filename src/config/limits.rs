@@ -167,8 +167,9 @@ impl Limits {
     /// least 16. Half of it is the closing allowance: connections that
     /// answered in full and are closing give their soft-cap seats back and
     /// wait out the FIN and the linger there. A headroom of 0 gives none.
-    /// Under a small soft cap with clients that reconnect at once, one busy
-    /// reactor worker can have more closes waiting than that: raise it.
+    /// Past the allowance a close keeps its seats until it ends;
+    /// [`Stats::closes_kept_seats`](crate::Stats::closes_kept_seats) counts
+    /// those, and when it grows under load, raise the headroom.
     #[must_use]
     pub const fn hard_cap_headroom(mut self, n: u32) -> Self {
         self.hard_cap_headroom = Some(n);

@@ -61,6 +61,14 @@ pub struct Stats {
     pub timed_out: u64,
     /// Replies the service deferred.
     pub deferred: u64,
+    /// Connections that answered in full and began to close while the
+    /// closing allowance was full, so they kept their seats until the close
+    /// ended. A count that grows under load means clients open connections
+    /// faster than closes finish; a larger
+    /// [`Limits::hard_cap_headroom`](crate::Limits::hard_cap_headroom) gives
+    /// the allowance more places. With a headroom of 0 there is no allowance
+    /// and every such close counts.
+    pub closes_kept_seats: u64,
     /// Bytes the connection machine consumed.
     pub bytes_in: u64,
     /// Bytes handed to the transport.
@@ -93,6 +101,7 @@ pub(crate) struct WorkerCounters {
     denied: AtomicU64,
     timed_out: AtomicU64,
     deferred: AtomicU64,
+    closes_kept_seats: AtomicU64,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     finished_draining: AtomicU64,
@@ -124,6 +133,9 @@ pub(crate) enum Count {
     Denied,
     TimedOut,
     Deferred,
+    /// A close after a full answer kept its seats: the closing allowance
+    /// was full (D-178).
+    ClosesKeptSeats,
     BytesIn(u64),
     BytesOut(u64),
     FinishedDraining,
@@ -169,6 +181,7 @@ impl Counters {
             Count::Denied => add(&w.denied, 1),
             Count::TimedOut => add(&w.timed_out, 1),
             Count::Deferred => add(&w.deferred, 1),
+            Count::ClosesKeptSeats => add(&w.closes_kept_seats, 1),
             Count::BytesIn(n) => add(&w.bytes_in, n),
             Count::BytesOut(n) => add(&w.bytes_out, n),
             Count::FinishedDraining => add(&w.finished_draining, 1),
@@ -195,6 +208,7 @@ impl Counters {
             s.denied += r(&w.denied);
             s.timed_out += r(&w.timed_out);
             s.deferred += r(&w.deferred);
+            s.closes_kept_seats += r(&w.closes_kept_seats);
             s.bytes_in += r(&w.bytes_in);
             s.bytes_out += r(&w.bytes_out);
             for (k, c) in w.refused_by.iter().enumerate() {
@@ -285,6 +299,7 @@ mod tests {
         c.count(0, Count::Requests);
         c.count(1, Count::Requests);
         c.count(1, Count::BytesOut(10));
+        c.count(0, Count::ClosesKeptSeats);
         c.count(
             0,
             Count::Refused {
@@ -296,6 +311,7 @@ mod tests {
         let s = c.sum();
         assert_eq!(s.requests, 2);
         assert_eq!(s.bytes_out, 10);
+        assert_eq!(s.closes_kept_seats, 1);
         assert_eq!(s.refused, 1);
         assert_eq!(s.refused_for(RefusalKind::Busy), 1);
         assert_eq!(s.refused_for(RefusalKind::Malformed), 0);

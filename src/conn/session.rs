@@ -14,7 +14,7 @@ use net_io::{
 };
 
 pub(crate) use super::seat::Cap;
-use super::seat::{Quiet, Seat, SeatGuard};
+use super::seat::{Early, Quiet, Seat, SeatGuard};
 use super::{Conn, Io, Phase, Shared, Step, Tables, Timeout};
 use crate::client::{ClientInfo, IngressKind, Scheme};
 use crate::config::{EngineChoice, ProxyKind};
@@ -227,7 +227,9 @@ impl<F: Family, S: Service<F>, H: Hooks> ServeSession<F, S, H> {
             return net_io::Step::Write;
         }
         if let Some(seat) = &self.seat {
-            seat.0.close_early();
+            if seat.0.close_early() == Early::Full {
+                self.conn.count_kept_seats(cx.worker().get());
+            }
         }
         s
     }

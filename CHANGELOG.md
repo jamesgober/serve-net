@@ -24,8 +24,12 @@
   allowance until it is closed: half the headroom between the soft cap and the
   hard cap, 8 places for `Workers::blocking(8)`. When that is full, a close
   keeps its seats until it ends, as before. Clients that open a connection per
-  request are no longer refused as busy while the server is at about half its
-  capacity. A client still reading its answer keeps its seat.
+  request are refused as busy far less often, and only when more closes are
+  waiting for their clients than the allowance holds. A client still reading
+  its answer keeps its seat.
+- `Stats::closes_kept_seats` counts closes that found the closing allowance
+  full and kept their seats. When it grows under load, raise
+  `Limits::hard_cap_headroom`.
 - `Envelope::worker` documents that it is net-io's own worker id.
 
 ---
