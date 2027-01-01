@@ -37,14 +37,31 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        # Falls on the full side: everything runs unless the comparison
+        # worked and named only dev/ and Markdown files. A tag, and a
+        # release commit (a subject that starts with a version), always run
+        # everything.
         run: |
           code=true
-          if [ -n "$BASE" ] && ! [[ "$BASE" =~ ^0+$ ]] && files=$(git diff --name-only "$BASE...$HEAD"); then
-            printf '%s\n' "$files"
-            if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -Ev '^dev/|\.md$' >/dev/null; then
-              code=false
-            fi
+          why="full run"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            why="a tag"
+          elif [ -z "$BASE" ] || [[ "$BASE" =~ ^0+$ ]]; then
+            why="no base to compare with"
+          elif ! files=$(git diff --name-only "$BASE...$HEAD") || ! subjects=$(git log --format=%s "$BASE..$HEAD"); then
+            why="the comparison failed"
+          elif [ -z "$files" ]; then
+            why="no files named"
+          elif printf '%s\n' "$subjects" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+'; then
+            why="a release commit"
+          elif printf '%s\n' "$files" | grep -Evq '^dev/|\.md$'; then
+            why="code changed"
+          else
+            code=false
+            why="only dev/ and Markdown"
           fi
+          printf '%s\n' "${files:-}"
+          echo "$why"
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
 
   test:
