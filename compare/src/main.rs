@@ -507,6 +507,7 @@ fn drive(addr: SocketAddr, conns: usize, depth: usize, until: Instant) -> (u64, 
 fn server(stack: &str, addr: SocketAddr, workers: u16) {
     match stack {
         "serve-net" => serve_net_server(addr, workers),
+        "net-io" => net_io_server(addr, workers),
         "hyper" => hyper_server(addr, workers),
         "soak" => soak_server(addr),
         "serve-net-blocking" => blocking::serve_net(addr, workers),
@@ -540,6 +541,56 @@ fn serve_net_server(addr: SocketAddr, workers: u16) {
         }))
         .expect("serve-net server");
     running.wait();
+}
+
+/// The same fixed page from net-io alone: a session that counts request
+/// heads by their blank line and queues one canned answer for each. No
+/// parsing, no limits: the floor serve-net's own work stands on.
+fn net_io_server(addr: SocketAddr, workers: u16) {
+    use serve_net::net_io::{
+        AllowAll, ConnectionInfo, DriverKind, Input, Limits, ListenerSpec, PrefixPolicy,
+        ServerBuilder, Session, SessionContext, Step,
+    };
+    const REPLY: &[u8] =
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 11\r\n\r\nhello world";
+    struct Fixed;
+    impl Session for Fixed {
+        fn on_data(&mut self, cx: &mut SessionContext<'_>, input: &mut Input) -> Step {
+            let bytes = input.bytes();
+            let mut at = 0;
+            let mut heads = 0;
+            while let Some(i) = bytes[at..].windows(4).position(|w| w == b"\r\n\r\n") {
+                at += i + 4;
+                heads += 1;
+            }
+            input.consume(at);
+            for _ in 0..heads {
+                if cx.output().push_static(REPLY).is_err() {
+                    return Step::Close;
+                }
+            }
+            if heads > 0 { Step::Write } else { Step::Read }
+        }
+    }
+    let mut builder = ServerBuilder::new()
+        .listener(ListenerSpec::tcp(addr))
+        .driver(DriverKind::Reactor)
+        .limits(
+            Limits::builder()
+                .max_per_source(4_000, PrefixPolicy::DEFAULT)
+                .build()
+                .expect("transport limits"),
+        );
+    if workers > 0 {
+        builder = builder.workers(workers);
+    }
+    let server = builder
+        .sessions(|_: &ConnectionInfo| Fixed)
+        .gate(AllowAll)
+        .build()
+        .expect("net-io server");
+    server.open_door().expect("open door");
+    server.wait_for_stop();
 }
 
 fn hyper_server(addr: SocketAddr, workers: u16) {
