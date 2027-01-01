@@ -205,7 +205,9 @@ net-io 0.8 and ws-net 0.10, both re-exported, so a minor version; the beta moves
 - [x] 0.12.0 (2026-12-10): serve-net's own work per request about 119 ns against NFR-1's 150 ns (D-154); an idle connection drops its engine, 528 bytes less per idle connection (D-155); the beta moves to 0.13.0 (D-156).
 
 ## v0.12.x - Patches
-- [ ] 0.12.7: `InFlightCap` borrows from a shared rest once a worker's half of a profile cap is full, and a cap under 64 per worker uses one shared counter, so nothing is refused under the cap's rate (D-170).
+- [x] 0.12.9 (2027-01-01): net-io 0.8.14; an HTTP/1.1 client that resets while its reply is deferred cancels the reply at once on both drivers, and a FIN keeps it (D-175).
+- [x] 0.12.8 (2026-12-31): a deferred reply completed before `call` returns is taken in the worker's request loop, at constant stack, and counts against `max_pipelined_per_wake`; a late wake no longer strands a reply (D-174).
+- [x] 0.12.7 (2026-12-11): `InFlightCap` borrows from a shared rest once a worker's half of a profile cap is full, and a cap under 64 per worker uses one shared counter, so nothing is refused under the cap's rate (D-170).
 - [x] 0.12.6 (2026-12-11): a busy refusal from admission that does not ask to close keeps an HTTP/1.1 keep-alive connection (D-169), found by the open-loop generator in `compare/` (D-168).
 - [x] 0.12.5 (2026-12-11): a streamed request body's piece can be taken off the worker, through a token or on the `Offload` pool, over HTTP/1.1 and HTTP/2, and the request deadline stops while the service holds a piece (D-164); `serve_net::testing` waits for a token completed on another thread (D-165); net-io 0.8.12 (D-166).
 - [x] 0.12.4 (2026-12-10): a streamed reply's part can be made off the worker, through `ReplyToken::complete_part` or on the `Offload` pool, over HTTP/1.1 and HTTP/2 (D-162); every HTTP/2 wake takes each reply that arrived, and a full completion queue no longer turns a taken reply into an empty one (D-163).

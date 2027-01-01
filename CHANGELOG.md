@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+---
+
+## [0.12.9] - 2027-01-01
+
 ### Changed
 - Requires net-io 0.8.14.
 
@@ -1151,7 +1155,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.8...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.9...HEAD
+[0.12.9]: https://github.com/jamesgober/serve-net/compare/v0.12.8...v0.12.9
 [0.12.8]: https://github.com/jamesgober/serve-net/compare/v0.12.7...v0.12.8
 [0.12.7]: https://github.com/jamesgober/serve-net/compare/v0.12.6...v0.12.7
 [0.12.6]: https://github.com/jamesgober/serve-net/compare/v0.12.5...v0.12.6
