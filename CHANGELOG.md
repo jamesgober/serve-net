@@ -13,6 +13,22 @@
 
 ---
 
+## [0.12.13] - 2027-01-02
+
+### Fixed
+- Connections are no longer closed as idle because the server itself stood
+  still. When a worker was held up past a connection's timeout (a service
+  call that blocked it, or a busy host), the connections whose request,
+  end of stream, or room to send arrived meanwhile were closed as if they
+  had been idle. Now what is already waiting is taken before a deadline is
+  judged. The request and handshake deadlines still count from their
+  start: a stall longer than those still ends the connection.
+- Windows: a worker that moved to another thread while the previous one
+  was still busy could wait for as long as that thread ran.
+
+### Changed
+- Requires net-io 0.8.20, which has both fixes.
+
 ## [0.12.12] - 2027-01-01
 
 ### Fixed
@@ -1218,7 +1234,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.12...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.13...HEAD
+[0.12.13]: https://github.com/jamesgober/serve-net/compare/v0.12.12...v0.12.13
 [0.12.12]: https://github.com/jamesgober/serve-net/compare/v0.12.11...v0.12.12
 [0.12.11]: https://github.com/jamesgober/serve-net/compare/v0.12.10...v0.12.11
 [0.12.10]: https://github.com/jamesgober/serve-net/compare/v0.12.9...v0.12.10
