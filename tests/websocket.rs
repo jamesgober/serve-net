@@ -722,6 +722,9 @@ fn test_ws_client_that_only_pings_is_checked_within_an_interval() {
     assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
     stop.store(true, Ordering::Release);
     pinger.join().unwrap();
+    // The client's Close ends the handshake; without it the server waits
+    // its 5 s close wait.
+    c.flush();
     wait_for("closed", || !seen.closed.lock().unwrap().is_empty());
     assert_eq!(*seen.closed.lock().unwrap(), vec![Some(1008)]);
 }
