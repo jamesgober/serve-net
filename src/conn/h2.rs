@@ -1409,6 +1409,32 @@ mod imp {
             }
         }
 
+        /// Whether the stream's deferred reply (or its dropped token) has
+        /// arrived; if not, its slot is cancelled in the same lock, so a
+        /// later `complete` returns `Expired`.
+        fn h2_arrived_else_cancel(&self, link: &H2Link<F>, id: u32) -> bool {
+            let Some(st) = link.streams.get(&id) else {
+                return false;
+            };
+            let Some(slot) = &st.ex.defer else {
+                return false;
+            };
+            let generation = st.ex.generation;
+            let mut state = slot.lock();
+            if matches!(
+                &*state,
+                SlotState::Completed(g, ..) | SlotState::Dropped(g) if *g == generation
+            ) {
+                return true;
+            }
+            if let SlotState::Completed(_, mut parts, _) =
+                core::mem::replace(&mut *state, SlotState::Idle)
+            {
+                self.shared.family.clear_parts(&mut parts, self.wipe);
+            }
+            false
+        }
+
         fn h2_cancel_deferred(&mut self, link: &mut H2Link<F>, id: u32) {
             if let Some(st) = link.streams.get_mut(&id) {
                 if let Some(slot) = &st.ex.defer {
@@ -1759,6 +1785,14 @@ mod imp {
                     }
                     #[cfg(feature = "ws")]
                     Phase2::Tunnel => self.h2_ws_timer(io, link, id),
+                    // A reply handed over while this timer ran goes out: its
+                    // `complete` returned Ok. Looked at and cancelled under
+                    // one lock (0.12.16).
+                    Phase2::Parked { .. } if self.h2_arrived_else_cancel(link, id) => {
+                        if let Some(g) = link.streams.get(&id).map(|s| s.ex.generation) {
+                            self.h2_take_completion(io, link, id, g);
+                        }
+                    }
                     // A part late after the head left: the reply cannot finish.
                     Phase2::Parked { part: true, .. } => {
                         self.h2_cancel_deferred(link, id);

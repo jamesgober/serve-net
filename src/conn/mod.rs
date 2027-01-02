@@ -1023,9 +1023,13 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             (Timeout::Park, State::Parked { generation, until }) => {
                 // A reply handed over before the deadline goes out: its
                 // `complete` returned Ok, and the wake may only be queued
-                // behind this timer (0.12.16).
-                let step = self.take_reply(io, generation, until);
-                if !matches!(step, Step::Park { .. }) {
+                // behind this timer (0.12.16). Looked at and cancelled under
+                // one lock, so a `complete` in between can't return Ok and
+                // then be thrown away.
+                if self.arrived_else_cancel(generation) {
+                    // Not taken only if `complete` took it back as `Busy`:
+                    // the deadline, already passed, comes again at once.
+                    let step = self.take_reply(io, generation, until);
                     return self.resume(io, step);
                 }
                 self.cancel_deferred();
@@ -2358,6 +2362,28 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         self.tail = None;
         self.state = State::Closed;
         Step::Abort
+    }
+
+    /// Whether the deferred reply of `generation` (or its dropped token) has
+    /// arrived; if not, the slot is cancelled in the same lock, so a later
+    /// `complete` returns `Expired`.
+    fn arrived_else_cancel(&mut self, generation: u64) -> bool {
+        let Some(slot) = self.ex.as_ref().and_then(|e| e.defer.as_ref()) else {
+            return false;
+        };
+        let mut state = slot.lock();
+        if matches!(
+            &*state,
+            SlotState::Completed(g, ..) | SlotState::Dropped(g) if *g == generation
+        ) {
+            return true;
+        }
+        if let SlotState::Completed(_, mut parts, _) =
+            core::mem::replace(&mut *state, SlotState::Idle)
+        {
+            self.shared.family.clear_parts(&mut parts, self.wipe);
+        }
+        false
     }
 
     fn cancel_deferred(&mut self) {

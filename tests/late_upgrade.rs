@@ -539,8 +539,10 @@ fn test_late_upgrade_racing_reply_timeout_ends_once() {
         s.write_all(&req).unwrap();
         let token = t.seen.token();
         let before = t.seen.ends().len();
-        // Around the deadline, from well before to just after.
-        std::thread::sleep(Duration::from_millis(150 + 5 * i));
+        // From well before the deadline to well after, so both sides are
+        // seen even on a runner whose sleeps run long; the rounds near
+        // 200 ms are the race.
+        std::thread::sleep(Duration::from_millis(20 + 15 * i));
         let r = complete_upgrade(token);
         let (head, _) = read_head(&mut s);
         wait_for("done", || t.seen.ends().len() > before);
