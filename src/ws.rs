@@ -515,6 +515,11 @@ pub(crate) struct WsLink {
     pub(crate) text: String,
     pub(crate) subprotocol: Option<&'static str>,
     pub(crate) last_input: Instant,
+    /// When the control line and the checkpoint last passed this
+    /// connection: before the last message, or on the timer. A quiet
+    /// connection is asked again one `interval` later, so a revoked session
+    /// is seen within an interval even when the client sends nothing.
+    pub(crate) checked_at: Instant,
     /// The next exchange deadline: a ping, a ping unanswered, or the end of
     /// a close handshake. net-io clears the deadline on every move to the
     /// idle phase, so the machine sets it again after each.
@@ -558,6 +563,7 @@ impl WsLink {
             text: String::new(),
             subprotocol: target.subprotocol,
             last_input: now,
+            checked_at: now,
             timer: now + target.ping_interval,
             ping_at: None,
             outbox,
@@ -573,12 +579,20 @@ impl WsLink {
 }
 
 impl WsLink {
-    /// The next deadline: `base`, the end of the current message's time, or
-    /// the end of a `WsSender` close's wait, whichever comes first.
+    /// The next deadline: `base`, the next check, the end of the current
+    /// message's time, or the end of a `WsSender` close's wait, whichever
+    /// comes first.
     pub(crate) fn deadline(&self, base: Instant) -> Instant {
+        let base = base.min(self.check_due());
         let base = self.close_due.map_or(base, |due| base.min(due));
         self.partial_since
             .map_or(base, |since| base.min(since + self.message_timeout))
+    }
+
+    /// When the control line and the checkpoint are asked again if no
+    /// message asks first.
+    pub(crate) fn check_due(&self) -> Instant {
+        self.checked_at + self.interval
     }
 
     /// The link's next wake: its timer, or the trim if that comes first.

@@ -195,6 +195,7 @@ impl Client {
                 Ok(Event::Text(t)) => Some(Got::Text(t.to_owned())),
                 Ok(Event::Binary(b)) => Some(Got::Binary(b.to_vec())),
                 Ok(Event::Ping(_)) => Some(Got::Ping),
+                Ok(Event::Pong(_)) => Some(Got::Pong),
                 Ok(Event::Close(f)) => Some(Got::Close(f.map(|f| f.code.as_u16()))),
                 Ok(Event::NeedInput) => None,
                 Ok(Event::Closed) => return None,
@@ -231,6 +232,8 @@ enum Got {
     Text(String),
     Binary(Vec<u8>),
     Ping,
+    /// Only a client that pings sees these.
+    Pong,
     Close(Option<u16>),
 }
 
@@ -614,6 +617,114 @@ fn test_ws_checkpoint_revokes_an_open_connection_1008() {
     assert_eq!(c.next(), Some(Got::Close(Some(1008))));
     c.flush();
     assert_eq!(c.next(), None);
+    wait_for("closed", || !seen.closed.lock().unwrap().is_empty());
+    assert_eq!(*seen.closed.lock().unwrap(), vec![Some(1008)]);
+}
+
+/// A server with the `Revoke` checkpoint, for the quiet-connection checks.
+fn start_revocable() -> (Arc<Seen>, Arc<AtomicBool>, serve_net::Running, SocketAddr) {
+    let seen = Arc::new(Seen::default());
+    let revoked = Arc::new(AtomicBool::new(false));
+    let app = App {
+        seen: Arc::clone(&seen),
+        echo: Arc::new(Echo(Arc::clone(&seen))),
+    };
+    let server = Server::builder()
+        .listener(ListenerSpec::tcp("web", "127.0.0.1:0"))
+        .checkpoint(Revoke(Arc::clone(&revoked)))
+        .serve(app)
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    (seen, revoked, server, addr)
+}
+
+/// Reads until the server's Close, answering its pings; the Close's code.
+/// Fails after 10 s: a feed never goes quiet, so the read timeout would not.
+fn until_close(c: &mut Client) -> Option<u16> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "no Close within 10 s");
+        match c.next() {
+            Some(Got::Ping) => c.flush(), // the queued Pong
+            Some(Got::Close(code)) => return code,
+            Some(_) => {}
+            None => panic!("the socket closed without a Close"),
+        }
+    }
+}
+
+/// A feed: only the server sends, and the client answers pings. A session
+/// revoked meanwhile is seen within one ping interval, with no message from
+/// the client to ask the checkpoint. Before 0.12.15 it was never seen.
+#[test]
+fn test_ws_feed_with_a_revoked_session_closes_1008_within_an_interval() {
+    let (seen, revoked, _server, addr) = start_revocable();
+    let (_, mut c) = Client::open(addr, "/ws-quiet", &[], b"").unwrap();
+    assert_eq!(c.next(), Some(Got::Text("hello".into())));
+    let sender = seen.sender.lock().unwrap().clone().unwrap();
+    sender.send_text("news").unwrap();
+    assert_eq!(c.next(), Some(Got::Text("news".into())));
+    revoked.store(true, Ordering::Release);
+    let at = Instant::now();
+    let feeder = std::thread::spawn(move || {
+        // Sends go on until the close refuses them (or the test gave up).
+        let until = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < until && sender.send_text("more news").is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        sender
+    });
+    assert_eq!(until_close(&mut c), Some(1008));
+    // One interval (1 s) from the last check, with room for a loaded machine.
+    assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+    let sender = feeder.join().unwrap();
+    assert_eq!(sender.send_text("late"), Err(WsSendError::Closed));
+    c.flush();
+    wait_for("closed", || !seen.closed.lock().unwrap().is_empty());
+    assert_eq!(*seen.closed.lock().unwrap(), vec![Some(1008)]);
+}
+
+/// A client that keeps the connection busy with pings of its own, so the
+/// server never pings and no message ever asks: checked all the same.
+#[test]
+fn test_ws_client_that_only_pings_is_checked_within_an_interval() {
+    let (seen, revoked, _server, addr) = start_revocable();
+    let (_, mut c) = Client::open(addr, "/ws-quiet", &[], b"").unwrap();
+    assert_eq!(c.next(), Some(Got::Text("hello".into())));
+    /// Stops the pinger however the test ends.
+    struct Stop(Arc<AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stop = Stop(Arc::clone(&stop));
+    let mut w = c.s.try_clone().unwrap();
+    let pinger = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut frames = Connection::client_with_seed([9; 32]);
+            while !stop.load(Ordering::Acquire) {
+                frames.send_ping(b"p").unwrap();
+                let out = frames.output().to_vec();
+                frames.advance_output(out.len());
+                if w.write_all(&out).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        })
+    };
+    revoked.store(true, Ordering::Release);
+    let at = Instant::now();
+    assert_eq!(until_close(&mut c), Some(1008));
+    assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+    stop.store(true, Ordering::Release);
+    pinger.join().unwrap();
+    // The client's Close ends the handshake; without it the server waits
+    // its 5 s close wait.
+    c.flush();
     wait_for("closed", || !seen.closed.lock().unwrap().is_empty());
     assert_eq!(*seen.closed.lock().unwrap(), vec![Some(1008)]);
 }

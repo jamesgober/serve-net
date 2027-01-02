@@ -203,6 +203,31 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         };
         let now = io.now();
         link.trim_if_due(now, self.wipe);
+        // No message asked for a whole interval: ask now, so a session
+        // revoked while only the server sends is seen all the same.
+        let open =
+            !link.finish && link.close_due.is_none() && link.conn.state() == ws_net::State::Open;
+        if open && now >= link.check_due() {
+            match self.ws_gate(&mut link) {
+                Gate::Deliver => {}
+                Gate::Closed => {
+                    link.partial_since = None;
+                    let step = if self.ws_push(io, &mut link) {
+                        Self::ws_idle(io, &link);
+                        Step::Read
+                    } else {
+                        Step::Write
+                    };
+                    self.ws = Some(link);
+                    return step;
+                }
+                Gate::Abort => {
+                    // `closed` is still owed: the link stays for it.
+                    self.ws = Some(link);
+                    return self.kill_upgraded();
+                }
+            }
+        }
         let due = link.last_input + link.interval;
         let slow = link
             .partial_since
@@ -565,6 +590,8 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             self.ws_deliver(link, text);
             if link.conn.state() != ws_net::State::Open {
                 // The service closed: wait for the client's Close, briefly.
+                // Senders are refused from now on, as after any Close.
+                link.outbox.close(self.wipe);
                 link.timer = io.now() + CLOSE_WAIT;
                 break;
             }
@@ -573,8 +600,10 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     }
 
     /// The checks a request passes before its service call, for each
-    /// message: the control line, then the checkpoint.
+    /// message and once an interval on a quiet connection: the control
+    /// line, then the checkpoint.
     fn ws_gate(&mut self, link: &mut WsLink) -> Gate {
+        link.checked_at = Instant::now();
         let critical = self
             .tables
             .profiles
@@ -668,6 +697,10 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             let _ = link.conn.close(code, reason);
             link.code = Some(code.as_u16());
         }
+        // Nothing leaves after the Close: `WsSender`s are refused with
+        // `Closed` from now on, not taken and dropped, and what waits is
+        // dropped (zeroed first under a wiping profile).
+        link.outbox.close(self.wipe);
     }
 
     /// Hands ws-net's output to the transport; `false` while some waits.
