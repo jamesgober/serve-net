@@ -2008,6 +2008,20 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     /// Encodes and hands over the reply.
     fn respond<I: Io>(&mut self, io: &mut I, outcome: Outcome) -> Step {
         if let Some(subprotocol) = self.shared.family.take_switch(&mut ex!(self).reply.parts) {
+            if self.shared.family.reply_stream(&ex!(self).reply.parts) {
+                // A streamed reply cannot switch: its head is a reply's.
+                self.shared
+                    .observer
+                    .service_error(&ex!(self).env, "upgrade in a streamed reply");
+                self.end = Some(EndReason::Refused);
+                return self.refuse(
+                    io,
+                    RefusalKind::Internal,
+                    500,
+                    None,
+                    RequestEnd::Refused(RefusalKind::Internal),
+                );
+            }
             return self.late_switch(io, subprotocol);
         }
         let control = self.checkpoint();
@@ -2188,7 +2202,6 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         Some(self.flush(io))
     }
 
-    /// Writes a refusal for the current request (which reached `head`) and closes.
     /// A reply that switches protocols (`HttpReply::upgrade`): only after
     /// `HeadAction::UpgradeLater`, and only once the control line and the
     /// checkpoint pass again, since seconds may have gone by since
@@ -2253,6 +2266,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         self.switch(io, *target)
     }
 
+    /// Writes a refusal for the current request (which reached `head`) and closes.
     fn refuse<I: Io>(
         &mut self,
         io: &mut I,

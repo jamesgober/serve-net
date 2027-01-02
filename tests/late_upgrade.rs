@@ -83,7 +83,7 @@ struct App {
 impl HttpService for App {
     fn head(&self, head: &HttpHead<'_>, _env: &mut Envelope) -> HeadAction {
         match head.path() {
-            "/now" | "/defer" | "/refuse" | "/chat" | "/badsub" => {
+            "/now" | "/defer" | "/refuse" | "/chat" | "/badsub" | "/streamed" => {
                 HeadAction::UpgradeLater(WebSocketTarget::shared(Arc::clone(&self.echo)).into())
             }
             _ => HeadAction::Proceed,
@@ -101,6 +101,11 @@ impl HttpService for App {
             "/now" | "/plain-upgrade" => reply.upgrade(),
             "/chat" => reply.upgrade_subprotocol("chat"),
             "/badsub" => reply.upgrade_subprotocol("nope"),
+            "/streamed" => {
+                reply.upgrade();
+                reply.stream().send(b"part");
+                return Outcome::More;
+            }
             "/refuse" => {
                 reply.text(403, "upstream refused");
             }
@@ -504,6 +509,19 @@ fn test_upgrade_on_a_request_that_did_not_ask_is_500() {
     let mut s = connect(t.addr);
     s.write_all(&req).unwrap();
     assert!(read_to_close(&mut s).starts_with("HTTP/1.1 500"));
+    assert_eq!(t.seen.opened.load(Ordering::SeqCst), 0);
+}
+
+/// A reply that asks to switch and also streams is a service bug: 500,
+/// nothing switched.
+#[test]
+fn test_upgrade_in_a_streamed_reply_is_500() {
+    let t = serve(Duration::from_secs(5));
+    let (_, req) = handshake("/streamed", &[]);
+    let mut s = connect(t.addr);
+    s.write_all(&req).unwrap();
+    let text = read_to_close(&mut s);
+    assert!(text.starts_with("HTTP/1.1 500"), "{text}");
     assert_eq!(t.seen.opened.load(Ordering::SeqCst), 0);
 }
 

@@ -1030,7 +1030,12 @@ mod imp {
             };
             if let Some(subprotocol) = self.shared.family.take_switch(&mut st.ex.reply.parts) {
                 #[cfg(feature = "ws")]
-                return self.h2_late_switch(io, link, id, subprotocol);
+                {
+                    if self.shared.family.reply_stream(&st.ex.reply.parts) {
+                        return self.h2_ws_internal(io, link, id, "upgrade in a streamed reply");
+                    }
+                    return self.h2_late_switch(io, link, id, subprotocol);
+                }
                 #[cfg(not(feature = "ws"))]
                 {
                     let _ = subprotocol;

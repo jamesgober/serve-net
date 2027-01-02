@@ -228,7 +228,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     }
 
     /// A service fault in an upgrade: reported, and the request gets a 500.
-    fn h2_ws_internal<I: Io>(
+    pub(super) fn h2_ws_internal<I: Io>(
         &mut self,
         io: &mut I,
         link: &mut H2Link<F>,
