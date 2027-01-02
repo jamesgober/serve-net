@@ -13,6 +13,21 @@
 
 ---
 
+## [0.12.15] - 2027-01-02
+
+### Fixed
+- An open WebSocket where only the server sends is checked again. The
+  checkpoint and the control line ran only before each message from the
+  client, so a feed whose client just answers pings was never checked
+  after it opened, and a revoked session went on receiving. Now a
+  connection no message has asked for a whole `ping_interval` is asked on
+  the timer: a revocation is seen within one interval (30 s by default),
+  and closes with 1008.
+- A `WsSender` is refused with `Closed` as soon as the server sends its
+  Close, for any reason (a denial, a drain, the service's own close).
+  Before, its messages were taken and then dropped unsent until the
+  connection ended, up to 5 s later.
+
 ## [0.12.14] - 2027-01-02
 
 ### Changed
@@ -1244,7 +1259,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.14...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.15...HEAD
+[0.12.15]: https://github.com/jamesgober/serve-net/compare/v0.12.14...v0.12.15
 [0.12.14]: https://github.com/jamesgober/serve-net/compare/v0.12.13...v0.12.14
 [0.12.13]: https://github.com/jamesgober/serve-net/compare/v0.12.12...v0.12.13
 [0.12.12]: https://github.com/jamesgober/serve-net/compare/v0.12.11...v0.12.12

@@ -205,6 +205,7 @@ net-io 0.8 and ws-net 0.10, both re-exported, so a minor version; the beta moves
 - [x] 0.12.0 (2026-12-10): serve-net's own work per request about 119 ns against NFR-1's 150 ns (D-154); an idle connection drops its engine, 528 bytes less per idle connection (D-155); the beta moves to 0.13.0 (D-156).
 
 ## v0.12.x - Patches
+- [x] 0.12.15 (2027-01-02): a quiet WebSocket is checked every `ping_interval`, so a revoked session is seen within one interval where only the server sends (D-186).
 - [x] 0.12.14 (2027-01-02): h2-net 0.3.3; a dropped body past `Discard`'s `max` gives back the connection window only, so its stream's window stays shut until the reply or `reply_timeout` (D-185).
 - [x] 0.12.13 (2027-01-02): net-io 0.8.20: a stalled worker no longer closes healthy connections as idle, and on Windows a moved worker no longer waits behind a busy thread (D-184).
 - [x] 0.12.12 (2027-01-01): `BodyPolicy::Discard` past `max` over HTTP/2 answers through the service and resets the stream with NO_ERROR instead of refusing with 413, giving back the window; no `100 Continue` for a dropped body, which is answered at once (D-183).
