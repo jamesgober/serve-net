@@ -52,12 +52,17 @@ fn answered(addr: SocketAddr, request: &[u8]) -> (TcpStream, String) {
 }
 
 /// As `answered`, closing at once; an error when the connection is reset.
-fn try_answered(addr: SocketAddr, request: &[u8]) -> std::io::Result<String> {
-    let mut s = TcpStream::connect(addr)?;
-    s.set_read_timeout(Some(Duration::from_secs(10)))?;
-    s.write_all(request)?;
+/// The answer, or the step that failed and how.
+fn try_answered(
+    addr: SocketAddr,
+    request: &[u8],
+) -> Result<String, (&'static str, std::io::Error)> {
+    let mut s = TcpStream::connect(addr).map_err(|e| ("connect", e))?;
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| ("timeout", e))?;
+    s.write_all(request).map_err(|e| ("write", e))?;
     let mut got = String::new();
-    s.read_to_string(&mut got)?;
+    s.read_to_string(&mut got).map_err(|e| ("read", e))?;
     Ok(got)
 }
 
@@ -94,16 +99,24 @@ fn per_request_clients(running: &Running) {
     let wrong = Arc::new(Mutex::new(Vec::<String>::new()));
     let busy = Arc::new(AtomicU64::new(0));
     let reset = Arc::new(AtomicU64::new(0));
+    // What each reset was, for the failure message: a reset from net-io's
+    // hard cap, or something before the server (a full accept queue).
+    let kinds = Arc::new(Mutex::new(Vec::<String>::new()));
     let clients: Vec<_> = (0..4)
         .map(|_| {
             let (wrong, busy, reset) = (Arc::clone(&wrong), Arc::clone(&busy), Arc::clone(&reset));
+            let kinds = Arc::clone(&kinds);
             std::thread::spawn(move || {
                 for _ in 0..2_000 {
                     // net-io's hard cap turns a connection away with a
                     // reset, before serve-net sees it.
-                    let Ok(got) = try_answered(addr, CLOSE) else {
-                        reset.fetch_add(1, Ordering::Relaxed);
-                        continue;
+                    let got = match try_answered(addr, CLOSE) {
+                        Ok(got) => got,
+                        Err((step, e)) => {
+                            reset.fetch_add(1, Ordering::Relaxed);
+                            kinds.lock().unwrap().push(format!("{step} {:?}", e.kind()));
+                            continue;
+                        }
                     };
                     if got.starts_with("HTTP/1.1 503") {
                         busy.fetch_add(1, Ordering::Relaxed);
@@ -131,7 +144,8 @@ fn per_request_clients(running: &Running) {
     assert_eq!(stats.shed_silent, 0);
     assert!(
         busy + reset == 0 || stats.closes_kept_seats > 0,
-        "{busy} refused and {reset} reset with no close keeping its seats"
+        "{busy} refused and {reset} reset with no close keeping its seats: {:?}",
+        kinds.lock().unwrap()
     );
     // The clients stopped: every close ends, and a client is served.
     served_again(addr);
