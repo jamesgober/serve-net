@@ -83,7 +83,7 @@ struct App {
 impl HttpService for App {
     fn head(&self, head: &HttpHead<'_>, _env: &mut Envelope) -> HeadAction {
         match head.path() {
-            "/now" | "/defer" | "/refuse" | "/chat" | "/badsub" | "/streamed" => {
+            "/now" | "/defer" | "/refuse" | "/chat" | "/badsub" | "/streamed" | "/emptysub" => {
                 HeadAction::UpgradeLater(WebSocketTarget::shared(Arc::clone(&self.echo)).into())
             }
             _ => HeadAction::Proceed,
@@ -101,6 +101,7 @@ impl HttpService for App {
             "/now" | "/plain-upgrade" => reply.upgrade(),
             "/chat" => reply.upgrade_subprotocol("chat"),
             "/badsub" => reply.upgrade_subprotocol("nope"),
+            "/emptysub" => reply.upgrade_subprotocol(""),
             "/streamed" => {
                 reply.upgrade();
                 reply.stream().send(b"part");
@@ -694,13 +695,22 @@ mod h2 {
         assert!(c.until(|c| status(c, 5).is_some()));
         assert_eq!(status(&c, 5), Some(200));
         assert_eq!(c.answers[&5].field("sec-websocket-protocol"), Some("chat"));
+        // An empty name never matches, even an offer with an empty element.
+        c.extended_connect(
+            7,
+            "websocket",
+            "/emptysub",
+            &[VERSION, ("sec-websocket-protocol", "a, ,b")],
+        );
+        assert!(c.until(|c| c.finished(7)));
+        assert_eq!(status(&c, 7), Some(500));
         // Revoked between admission and the switch.
-        c.extended_connect(7, "websocket", "/defer", &[VERSION]);
+        c.extended_connect(9, "websocket", "/defer", &[VERSION]);
         let token = t.seen.token();
         t.revoked.store(true, Ordering::Release);
         complete_upgrade(token).unwrap();
-        assert!(c.until(|c| c.finished(7)));
-        assert_eq!(status(&c, 7), Some(403));
+        assert!(c.until(|c| c.finished(9)));
+        assert_eq!(status(&c, 9), Some(403));
         let _ = t.server.drain(Duration::from_secs(2));
     }
 

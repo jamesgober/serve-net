@@ -820,7 +820,8 @@ pub(crate) fn late_handshake(
             let offered = head
                 .header_all("sec-websocket-protocol")
                 .flat_map(|v| v.split(|b| *b == b','))
-                .any(|t| t.trim_ascii() == p.as_bytes());
+                .map(<[u8]>::trim_ascii)
+                .any(|t| !t.is_empty() && t == p.as_bytes());
             if !offered {
                 return Err(internal);
             }
