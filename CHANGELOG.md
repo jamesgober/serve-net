@@ -13,6 +13,19 @@
 
 ---
 
+## [0.12.12] - 2027-01-01
+
+### Fixed
+- Over HTTP/2, a request body under `BodyPolicy::Discard { max }` that went
+  past `max` was refused with 413, and the service's own reply never went
+  out. It is now answered as over HTTP/1.1 and as documented: the service
+  is called at once, its reply goes out whole, and the stream is reset with
+  `NO_ERROR`. The window of every dropped byte goes back, so the
+  connection's other streams never wait on it, and the connection goes on.
+- A request with `Expect: 100-continue` whose body is only dropped got
+  `100 Continue`, inviting a body nobody reads. It now gets none: the
+  service is called at once, and the connection closes after the reply.
+
 ## [0.12.11] - 2027-01-01
 
 ### Added
@@ -1205,7 +1218,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.11...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.12...HEAD
+[0.12.12]: https://github.com/jamesgober/serve-net/compare/v0.12.11...v0.12.12
 [0.12.11]: https://github.com/jamesgober/serve-net/compare/v0.12.10...v0.12.11
 [0.12.10]: https://github.com/jamesgober/serve-net/compare/v0.12.9...v0.12.10
 [0.12.9]: https://github.com/jamesgober/serve-net/compare/v0.12.8...v0.12.9

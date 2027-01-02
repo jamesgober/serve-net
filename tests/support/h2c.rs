@@ -55,6 +55,8 @@ pub struct H2c {
     pub closed: bool,
     /// The server's settings, in the order sent.
     pub settings: Vec<(SettingId, u32)>,
+    /// Window the server granted, by stream (0: the connection).
+    pub granted: HashMap<u32, u64>,
 }
 
 impl H2c {
@@ -79,6 +81,7 @@ impl H2c {
             goaway: None,
             closed: false,
             settings: Vec::new(),
+            granted: HashMap::new(),
         };
         let mut hello = frame::PREFACE.to_vec();
         frame::settings_frame(settings, 16_384, &mut hello).unwrap();
@@ -350,6 +353,9 @@ impl H2c {
                     self.answers.entry(stream.value()).or_default().reset = Some(code);
                 }
                 Frame::GoAway { code, .. } => self.goaway = Some(code),
+                Frame::WindowUpdate { stream, increment } => {
+                    *self.granted.entry(stream.value()).or_default() += u64::from(increment);
+                }
                 _ => {}
             }
             at += len;

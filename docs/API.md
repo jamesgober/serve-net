@@ -1416,7 +1416,7 @@ What `head` decided. `Refuse` answers with the engine's refusal bytes for that s
 pub enum BodyPolicy {
     Buffer { max: u64 },      // read the whole body before call (the default, max = Limits::max_body)
     Stream,                   // P2, 0.5.0: one call per piece of the body as it arrives
-    Discard { max: u64 },     // read and drop up to max, then the reply; beyond max, close without reading
+    Discard { max: u64 },     // read and drop up to max, then the reply; beyond max, the reply at once, then close (HTTP/2: reset the stream)
 }
 ```
 
@@ -1424,7 +1424,7 @@ pub enum BodyPolicy {
 |---|---|---|---|
 | `Buffer` | the body is read into a pooled buffer, bounded by `max` and the engine's own `max_body` (the smaller wins), under the request deadline and the minimum rate; a declared length over the bound is refused (413) before any body byte is read | P0 | `0.3.0` |
 | `Stream` | repeated `call`s with `HttpBody::Chunk`, one per piece of the body as it arrives, reads paused during each call; the same on every driver. A request with no body gets one call with empty bytes and `last: true`. Each call returns `Outcome::More` until the last piece; answering earlier drops the rest of the body and closes the connection (over HTTP/2, the stream is reset with `NO_ERROR` once the reply is out, and the connection goes on). The engine's `max_body`, the request deadline, and the minimum rate apply; `head` is where to refuse before any body byte. `BeforeDispatch` runs for each piece. A piece's call may defer (0.12.5): the service takes the piece's bytes along, and the token's `complete_part()` asks for the next piece as `More` does, or `complete()` answers; no more of the body is read while the token is out, each piece has its own `reply_timeout` and place under `max_deferred_per_worker`, and the request deadline does not run while the service holds a piece. Under `Offload` each piece of an `Io` or `Cpu` service is a job on the pool. Over HTTP/2 (0.11.2) the pieces are the same: the bytes one read brought, however many DATA frames carried them, then one empty `last` piece at `END_STREAM`; while a part of a streamed reply waits on the client's window, the body that arrives is held, its window stays shut, and it comes in the next call | P2 | `0.5.0` |
-| `Discard` | for answering without the body (a redirect after a large upload attempt): the body is read and dropped up to `max` so the connection stays usable; beyond `max` the connection closes after the reply | P0 | `0.3.0` |
+| `Discard` | for answering without the body (a redirect after a large upload attempt): the body is read and dropped up to `max` so the connection stays usable; beyond `max` the service is called at once and the connection closes after the reply. Over HTTP/2 (0.12.12) the same holds per stream: the reply goes out whole, the stream is reset with `NO_ERROR` (RFC 9113 section 8.1), the window of every dropped byte goes back so the connection's other streams never wait on it, and the connection goes on. A request with `Expect: 100-continue` gets no `100 Continue` for a body that is only dropped (0.12.12, RFC 9110 section 10.1.1): a client that waits for it would never send the body, so the service is called at once and the connection closes after the reply; one that declares no body (`Content-Length: 0`) is served as usual | P0 | `0.3.0` |
 
 ### `HttpRequest`, `HttpBody`
 
