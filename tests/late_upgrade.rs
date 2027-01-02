@@ -686,6 +686,33 @@ mod h2 {
         let _ = t.server.drain(Duration::from_secs(2));
     }
 
+    /// Over HTTP/2 the stream carries no body before its 200: DATA sent
+    /// early is refused with 413 and the stream ends, and the switch that
+    /// comes later finds nobody waiting. (Over HTTP/1.1 such frames wait in
+    /// the socket and go to the WebSocket; browsers send none either way.)
+    #[test]
+    fn test_h2_late_upgrade_data_before_the_200_is_refused() {
+        let t = serve_on(Duration::from_secs(5), true);
+        let mut c = client(t.addr);
+        c.extended_connect(1, "websocket", "/defer", &[VERSION]);
+        let token = t.seen.token();
+        let mut frames = Connection::client_with_seed([3; 32]);
+        frames.send_text("early").unwrap();
+        let out = frames.output().to_vec();
+        c.data(1, &out, false);
+        assert!(c.until(|c| c.finished(1)));
+        assert_eq!(status(&c, 1), Some(413));
+        assert_eq!(complete_upgrade(token), Err(()));
+        assert_eq!(
+            t.seen.ends(),
+            vec![RequestEnd::Refused(
+                serve_net::engine::RefusalKind::TooLarge
+            )]
+        );
+        assert_eq!(t.seen.opened.load(Ordering::SeqCst), 0);
+        let _ = t.server.drain(Duration::from_secs(2));
+    }
+
     #[test]
     fn test_h2_late_upgrade_stream_reset_while_deferred() {
         let t = serve_on(Duration::from_secs(5), true);
