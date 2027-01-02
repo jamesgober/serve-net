@@ -543,6 +543,27 @@ pub trait Family: Send + Sync + 'static {
         let _ = (head, target);
         Ok(())
     }
+    /// Whether an upgrade decided after `call` (`HeadAction::UpgradeLater`)
+    /// may go on to `call`: the handshake and the target's policy, judged
+    /// on the head before admission, so a bad one never reaches the
+    /// service. The default refuses with 500: a family without upgrades.
+    fn upgrade_later_allowed(
+        &self,
+        head: &Self::Head<'_>,
+        target: &UpgradeTarget,
+    ) -> Result<(), EngineError> {
+        let _ = (head, target);
+        Err(EngineError {
+            kind: RefusalKind::Internal,
+            status: 500,
+        })
+    }
+    /// The switch a reply asks for, taken out of it: `Some` with the
+    /// subprotocol named when switching, if any. The default has none.
+    fn take_switch(&self, parts: &mut Self::Parts) -> Option<Option<Box<str>>> {
+        let _ = parts;
+        None
+    }
     /// Checks the handshake of an upgrade the service asked for and writes
     /// the switch response. After it the engine reports
     /// [`EngineEvent::Upgraded`] and [`Engine::remaining_input`] holds the

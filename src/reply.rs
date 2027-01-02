@@ -502,6 +502,23 @@ mod tests {
         }
     }
 
+    /// A late upgrade handed over while the worker's queue is full stays in
+    /// the token, to retry or drop; the slot waits for it again.
+    #[test]
+    fn test_full_queue_keeps_an_upgrade_in_the_token() {
+        let (slot, mut token) = deferred(Arc::new(Full));
+        token.reply().upgrade_subprotocol("chat");
+        let Err(CompleteError::Busy(mut back)) = token.finish(Ending::Done) else {
+            panic!("expected Busy");
+        };
+        assert!(matches!(*slot.lock(), SlotState::Waiting(7)));
+        assert_eq!(back.reply().parts().switch_asked(), Some(Some("chat")));
+        let Err(CompleteError::Busy(mut again)) = back.finish(Ending::Done) else {
+            panic!("expected Busy");
+        };
+        assert_eq!(again.reply().parts().switch_asked(), Some(Some("chat")));
+    }
+
     #[test]
     fn test_full_queue_gives_the_reply_back_and_waits_again() {
         let (slot, mut token) = deferred(Arc::new(Full));

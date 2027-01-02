@@ -25,6 +25,7 @@ use super::{H2Link, H2Stream, Phase2};
 use crate::engine::{Family, RefusalKind, Service};
 use crate::error::EndReason;
 use crate::hooks::{Checkpoint, CheckpointAt, Hooks, Observer, Verdict};
+use crate::net::ControlState;
 use crate::service::{RequestEnd, UpgradeTarget};
 use crate::ws::{Outbox, WsLink};
 
@@ -66,7 +67,8 @@ fn handshake(
         let offered = view
             .header_all("sec-websocket-protocol")
             .flat_map(|v| v.split(|b| *b == b','))
-            .any(|t| t.trim_ascii() == p.as_bytes());
+            .map(<[u8]>::trim_ascii)
+            .any(|t| !t.is_empty() && t == p.as_bytes());
         if !offered {
             return Err(Handshake::NotOffered);
         }
@@ -113,7 +115,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             }
             Verdict::Kill => return self.h2_kill(link),
         }
-        match handshake(&st.head, ws.subprotocol) {
+        match handshake(&st.head, ws.subprotocol_name()) {
             Ok(()) => {}
             Err(Handshake::Malformed) => {
                 return self.h2_refuse(
@@ -137,7 +139,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         };
         let stream = StreamId::masked(id);
         let fields: Vec<(&str, &[u8])> = ws
-            .subprotocol
+            .subprotocol_name()
             .map(|p| ("sec-websocket-protocol", p.as_bytes()))
             .into_iter()
             .collect();
@@ -179,8 +181,55 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         });
     }
 
+    /// A reply that switches (`HttpReply::upgrade`) on a stream whose
+    /// request asked with `HeadAction::UpgradeLater`: the control line
+    /// again (seconds may have passed since admission), then the switch,
+    /// which asks the checkpoint and checks the handshake.
+    pub(super) fn h2_late_switch<I: Io>(
+        &mut self,
+        io: &mut I,
+        link: &mut H2Link<F>,
+        id: u32,
+        subprotocol: Option<Box<str>>,
+    ) {
+        let Some(st) = link.streams.get_mut(&id) else {
+            return;
+        };
+        let Some(mut target) = st.late.take() else {
+            return self.h2_ws_internal(
+                io,
+                link,
+                id,
+                "upgrade on a request that did not ask for one with UpgradeLater",
+            );
+        };
+        let lane = st.ex.env.lane;
+        let critical = self
+            .tables
+            .profiles
+            .compiled(st.ex.env.profile)
+            .is_some_and(|c| c.profile.critical);
+        let retry = Some(core::time::Duration::from_secs(1));
+        let refused = match self.checkpoint() {
+            ControlState::Draining | ControlState::Stopping => {
+                Some((RefusalKind::Draining, RequestEnd::Drained))
+            }
+            ControlState::Lockdown if !critical => Some((RefusalKind::Busy, RequestEnd::Shed)),
+            ControlState::Shed { from_lane } if lane >= from_lane => {
+                Some((RefusalKind::Busy, RequestEnd::Shed))
+            }
+            _ => None,
+        };
+        if let Some((kind, end)) = refused {
+            return self.h2_refuse(io, link, id, kind, 503, retry, end);
+        }
+        let UpgradeTarget::WebSocket(ws) = &mut *target;
+        ws.late_subprotocol = subprotocol;
+        self.h2_ws_switch(io, link, id, *target);
+    }
+
     /// A service fault in an upgrade: reported, and the request gets a 500.
-    fn h2_ws_internal<I: Io>(
+    pub(super) fn h2_ws_internal<I: Io>(
         &mut self,
         io: &mut I,
         link: &mut H2Link<F>,

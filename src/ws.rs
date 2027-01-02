@@ -391,6 +391,9 @@ pub struct WebSocketTarget {
     pub(crate) message_timeout: Duration,
     /// `None` is the same-origin rule, which costs no allocation.
     pub(crate) origins: Option<Arc<ws_net::OriginPolicy>>,
+    /// The subprotocol named when a late upgrade switched
+    /// (`HttpReply::upgrade_subprotocol`); it replaces `subprotocol`.
+    pub(crate) late_subprotocol: Option<Box<str>>,
 }
 
 impl WebSocketTarget {
@@ -415,7 +418,14 @@ impl WebSocketTarget {
             ping_interval: DEFAULT_PING_INTERVAL,
             message_timeout: DEFAULT_MESSAGE_TIMEOUT,
             origins: None,
+            late_subprotocol: None,
         }
+    }
+
+    /// The subprotocol the switch names: one given when switching, else the
+    /// target's own.
+    pub(crate) fn subprotocol_name(&self) -> Option<&str> {
+        self.late_subprotocol.as_deref().or(self.subprotocol)
     }
 
     /// ws-net's frame and message budgets, checked from frame headers before
@@ -514,6 +524,8 @@ pub(crate) struct WsLink {
     pub(crate) scratch: Vec<u8>,
     pub(crate) text: String,
     pub(crate) subprotocol: Option<&'static str>,
+    /// A subprotocol named when switching, for `UpgradedConn`.
+    pub(crate) subprotocol_name: Option<Box<str>>,
     pub(crate) last_input: Instant,
     /// When the control line and the checkpoint last passed this
     /// connection: before the last message, or on the timer. A quiet
@@ -561,7 +573,12 @@ impl WsLink {
             backlog: Vec::new(),
             scratch: Vec::new(),
             text: String::new(),
-            subprotocol: target.subprotocol,
+            subprotocol: if target.late_subprotocol.is_some() {
+                None
+            } else {
+                target.subprotocol
+            },
+            subprotocol_name: target.late_subprotocol.clone(),
             last_input: now,
             checked_at: now,
             timer: now + target.ping_interval,
@@ -750,7 +767,7 @@ pub(crate) fn switch_http1(
         Err(ws_net::HandshakeError::MissingUpgrade) => return Err(internal),
         Err(_) => return Err(malformed),
     };
-    if let Some(p) = target.subprotocol {
+    if let Some(p) = target.subprotocol_name() {
         if !handshake.protocols().any(|offered| offered == p) {
             return Err(internal);
         }
@@ -758,7 +775,7 @@ pub(crate) fn switch_http1(
     let mut fields: [(&str, &[u8]); 2] = [("", &[]); 2];
     fields[0] = ("sec-websocket-accept", handshake.accept_key().as_bytes());
     let mut n = 1;
-    if let Some(p) = target.subprotocol {
+    if let Some(p) = target.subprotocol_name() {
         fields[1] = ("sec-websocket-protocol", p.as_bytes());
         n = 2;
     }
@@ -770,6 +787,61 @@ pub(crate) fn switch_http1(
     if engine.conn.write_head(&response, Some(date), out).is_err() {
         out.bytes.truncate(start);
         return Err(internal);
+    }
+    Ok(())
+}
+
+/// The handshake of an upgrade decided after `call`, checked on the head
+/// before admission: what `switch_http1` (or over HTTP/2 the stream's
+/// switch) would refuse, so a bad handshake never reaches the service.
+/// A subprotocol named only when switching is checked then.
+pub(crate) fn late_handshake(
+    head: &crate::http::HttpHead<'_>,
+    target: &WebSocketTarget,
+) -> Result<(), EngineError> {
+    let internal = EngineError {
+        kind: RefusalKind::Internal,
+        status: 500,
+    };
+    let malformed = EngineError {
+        kind: RefusalKind::Malformed,
+        status: 400,
+    };
+    // The service asked for an upgrade the client did not offer: its bug.
+    if !head.is_upgrade() {
+        return Err(internal);
+    }
+    if head.is_h2_websocket() {
+        let mut versions = head.header_all("sec-websocket-version");
+        if versions.next() != Some(&b"13"[..]) || versions.next().is_some() {
+            return Err(malformed);
+        }
+        if let Some(p) = target.subprotocol {
+            let offered = head
+                .header_all("sec-websocket-protocol")
+                .flat_map(|v| v.split(|b| *b == b','))
+                .map(<[u8]>::trim_ascii)
+                .any(|t| !t.is_empty() && t == p.as_bytes());
+            if !offered {
+                return Err(internal);
+            }
+        }
+        return Ok(());
+    }
+    let raw = head.raw();
+    let handshake = match ws_net::ServerHandshake::from_request(
+        raw.method_str(),
+        raw.target(),
+        raw.headers(),
+    ) {
+        Ok(h) => h,
+        Err(ws_net::HandshakeError::MissingUpgrade) => return Err(internal),
+        Err(_) => return Err(malformed),
+    };
+    if let Some(p) = target.subprotocol {
+        if !handshake.protocols().any(|offered| offered == p) {
+            return Err(internal);
+        }
     }
     Ok(())
 }

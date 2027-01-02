@@ -49,6 +49,18 @@ pub struct HttpHead<'a> {
 }
 
 impl<'a> HttpHead<'a> {
+    /// The head as the engine parsed it.
+    #[cfg(feature = "ws")]
+    pub(crate) fn raw(&self) -> &RequestHead<'a> {
+        &self.raw
+    }
+
+    /// An HTTP/2 extended `CONNECT` for `websocket`.
+    #[cfg(feature = "ws")]
+    pub(crate) fn is_h2_websocket(&self) -> bool {
+        self.h2_websocket
+    }
+
     /// The method.
     #[must_use]
     pub fn method(&self) -> Method {
@@ -559,6 +571,9 @@ pub struct HttpParts {
     /// so a field value or body that outgrows its block zeroes the block it
     /// leaves, and a body set again zeroes the one it replaces (D-140).
     wipe: bool,
+    /// The reply is a protocol switch (`HttpReply::upgrade`), with the
+    /// subprotocol named when switching, if any.
+    switch: Option<Option<Box<str>>>,
 }
 
 /// Reading a reply back, through [`Reply::parts`](crate::Reply::parts): what
@@ -659,6 +674,13 @@ impl HttpParts {
         self.fault = None;
         self.send_body = false;
         self.wipe = wipe;
+        self.switch = None;
+    }
+
+    /// Whether the reply asks to switch protocols (unit tests).
+    #[cfg(test)]
+    pub(crate) fn switch_asked(&self) -> Option<Option<&str>> {
+        self.switch.as_ref().map(|s| s.as_deref())
     }
 
     /// Empties the copied body, zeroing it first on a wiping profile.
@@ -750,6 +772,25 @@ impl ReplyStream<'_> {
 }
 
 impl Reply<HttpFamily> {
+    /// Switches protocols: to the target `head` gave with
+    /// [`HeadAction::UpgradeLater`](crate::HeadAction::UpgradeLater), once
+    /// the control line and the checkpoint pass again. In `call`, or
+    /// through a deferred reply's token (`token.reply().upgrade()`, then
+    /// `complete()`). Whatever else the reply holds is not sent; how the
+    /// request ended comes to `done` (`RequestEnd::Upgraded`, or the
+    /// refusal's end). On a request that did not ask with `UpgradeLater`,
+    /// the reply is the 500 refusal. (0.12.16)
+    pub fn upgrade(&mut self) {
+        self.parts.switch = Some(None);
+    }
+
+    /// [`upgrade`](Self::upgrade), naming the subprotocol in the 101 (over
+    /// HTTP/2, the 200): one the client offered, else the 500 refusal. The
+    /// name is copied for this connection only. (0.12.16)
+    pub fn upgrade_subprotocol(&mut self, name: &str) {
+        self.parts.switch = Some(Some(name.into()));
+    }
+
     /// Sends the reply in parts with chunked encoding (close-delimited to an
     /// HTTP/1.0 client), for bodies too large to hold or not yet known.
     ///
@@ -1257,6 +1298,25 @@ impl Family for HttpFamily {
             #[cfg(feature = "ws")]
             UpgradeTarget::WebSocket(ref t) => crate::ws::switch_http1(engine, t, unix_secs, out),
         }
+    }
+
+    fn upgrade_later_allowed(
+        &self,
+        head: &HttpHead<'_>,
+        target: &UpgradeTarget,
+    ) -> Result<(), EngineError> {
+        let _ = &head;
+        match *target {
+            #[cfg(feature = "ws")]
+            UpgradeTarget::WebSocket(ref t) => {
+                crate::ws::origin_allowed(head, t)?;
+                crate::ws::late_handshake(head, t)
+            }
+        }
+    }
+
+    fn take_switch(&self, parts: &mut HttpParts) -> Option<Option<Box<str>>> {
+        parts.switch.take()
     }
 }
 

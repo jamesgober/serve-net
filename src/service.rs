@@ -67,6 +67,17 @@ pub enum HeadAction {
     /// Admission and the checkpoints apply to the upgrade request as to any
     /// other.
     Upgrade(UpgradeTarget),
+    /// An upgrade the service decides after `call` (a proxy that switches
+    /// only once the server behind it has). Everything `Upgrade` checks is
+    /// checked here, before `call`: the handshake, the target's origin
+    /// policy, admission, the checkpoints, no declared body. `call` then
+    /// runs as for any request; a reply with
+    /// [`HttpReply::upgrade`](crate::HttpReply::upgrade), made in `call` or
+    /// through a deferred
+    /// reply's token, switches to `target` after the control line and the
+    /// checkpoint are asked once more. Any other reply is sent as it is, and
+    /// over HTTP/1.1 the connection closes after it. (0.12.16)
+    UpgradeLater(UpgradeTarget),
 }
 
 impl HeadAction {
@@ -102,6 +113,8 @@ pub struct UpgradedConn {
     pub(crate) env: Envelope,
     pub(crate) protocol: &'static str,
     pub(crate) subprotocol: Option<&'static str>,
+    /// A subprotocol named when the switch was made (`upgrade_subprotocol`).
+    pub(crate) named: Option<Box<str>>,
 }
 
 impl UpgradedConn {
@@ -117,10 +130,19 @@ impl UpgradedConn {
         self.protocol
     }
 
-    /// The subprotocol the 101 named, if any.
+    /// The subprotocol the 101 named, if the target named it
+    /// (`WebSocketTarget::subprotocol`). A name given when switching
+    /// (`HttpReply::upgrade_subprotocol`) is only in
+    /// [`subprotocol_name`](Self::subprotocol_name).
     #[must_use]
     pub fn subprotocol(&self) -> Option<&'static str> {
         self.subprotocol
+    }
+
+    /// The subprotocol the 101 named, either way. (0.12.16)
+    #[must_use]
+    pub fn subprotocol_name(&self) -> Option<&str> {
+        self.named.as_deref().or(self.subprotocol)
     }
 }
 
