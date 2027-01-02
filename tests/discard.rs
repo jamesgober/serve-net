@@ -11,7 +11,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serve_net::{
     BodyPolicy, Envelope, HeadAction, HttpBody, HttpHead, HttpReply, HttpRequest, HttpService,
@@ -60,14 +60,6 @@ impl HttpService for Dropper {
                 Outcome::Done
             }
         }
-    }
-}
-
-fn eventually(what: &str, mut f: impl FnMut() -> bool) {
-    let until = Instant::now() + WAIT;
-    while !f() {
-        assert!(Instant::now() < until, "{what}");
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -178,15 +170,25 @@ fn test_http1_discard_with_no_body_keeps_the_connection() {
 }
 
 #[cfg(feature = "h2")]
-mod h2 {
-    #[path = "../support/h2c.rs"]
-    mod h2c;
+#[path = "support/h2c.rs"]
+mod h2c;
 
+#[cfg(feature = "h2")]
+mod h2 {
     use super::*;
+    use crate::h2c::H2c;
     use h2_net::ErrorCode;
     use h2_net::frame::SettingId;
-    use h2c::H2c;
     use serve_net::{EngineChoice, Ingress, Profile, ProfileId, ProxySource, TrustedProxies};
+    use std::time::Instant;
+
+    fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+        let until = Instant::now() + WAIT;
+        while !f() {
+            assert!(Instant::now() < until, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     fn serve(service: Dropper) -> serve_net::Running {
         Server::builder()
