@@ -242,6 +242,11 @@ mod imp {
             loop {
                 let mut release = None;
                 let mut complete = None;
+                // A dropped body past its limit: its bytes go back to the
+                // connection's window only, so the stream's stays shut and
+                // the client cannot keep sending into nothing until the
+                // reply; the other streams get the window back.
+                let mut dropped = false;
                 match link.conn.poll()? {
                     None => return Ok(()),
                     Some(Event::Request {
@@ -279,6 +284,7 @@ mod imp {
                                 st.peer_ended = true;
                             }
                             complete = Some((id, taken, end_stream));
+                            dropped = taken == Taken::Past;
                         }
                         release = Some((stream, free));
                     }
@@ -296,7 +302,9 @@ mod imp {
                 }
                 if let Some((stream, n)) = release {
                     // The bytes were copied (or dropped): the window opens again.
-                    if n > 0 {
+                    if n > 0 && dropped {
+                        link.conn.discard(stream, n);
+                    } else if n > 0 {
                         link.conn.release(stream, n);
                     }
                 }
@@ -314,8 +322,9 @@ mod imp {
                         // called now, as over HTTP/1.1, once. Its reply goes
                         // out whole and the stream is reset with NO_ERROR
                         // (`h2_end_stream`); the connection stays. Bytes that
-                        // come meanwhile are dropped and their window given
-                        // back, so the other streams never wait on them.
+                        // come meanwhile are dropped and give back the
+                        // connection's window only (`discard`): the stream's
+                        // stays shut, and the other streams never wait.
                         if st.phase == Phase2::Reading {
                             self.h2_dispatch(io, link, id, None);
                         }

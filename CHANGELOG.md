@@ -13,6 +13,16 @@
 
 ---
 
+## [0.12.14] - 2027-01-02
+
+### Changed
+- Over HTTP/2, a body dropped past `BodyPolicy::Discard`'s `max` no longer
+  opens its stream's window again. The client stops at that window and
+  gets its reply (or the 503 at `reply_timeout` if none comes), then the
+  reset; before, it could keep sending bytes nobody reads until the reply.
+  The connection's window still comes back, so other streams never wait.
+- Requires h2-net 0.3.3.
+
 ## [0.12.13] - 2027-01-02
 
 ### Fixed
@@ -1234,7 +1244,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.13...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.14...HEAD
+[0.12.14]: https://github.com/jamesgober/serve-net/compare/v0.12.13...v0.12.14
 [0.12.13]: https://github.com/jamesgober/serve-net/compare/v0.12.12...v0.12.13
 [0.12.12]: https://github.com/jamesgober/serve-net/compare/v0.12.11...v0.12.12
 [0.12.11]: https://github.com/jamesgober/serve-net/compare/v0.12.10...v0.12.11
