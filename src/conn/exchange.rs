@@ -76,6 +76,10 @@ pub(crate) enum Admission {
     Proceed(BodyPolicy),
     /// The service asked for an upgrade, and it passed admission.
     Upgrade(UpgradeTarget),
+    /// The service asked for an upgrade it decides after `call`, and it
+    /// passed admission: `call` runs, and a reply that switches goes to
+    /// this target.
+    UpgradeLater(UpgradeTarget),
     /// Refuse the request with this status; `reason` is how the connection
     /// ends when the protocol closes it. `keep`: the refusal may leave the
     /// connection open for the next request (an admission shed that did not
@@ -249,6 +253,9 @@ impl<F: Family> Exchange<F> {
         // is known (a WebSocket origin).
         let upgrade_refused = match &action {
             HeadAction::Upgrade(target) => shared.family.upgrade_allowed(head, target).err(),
+            HeadAction::UpgradeLater(target) => {
+                shared.family.upgrade_later_allowed(head, target).err()
+            }
             _ => None,
         };
         HeadDecision {
@@ -283,6 +290,7 @@ impl<F: Family> Exchange<F> {
             };
         }
         let mut upgrade = None;
+        let mut later = None;
         let policy = match decision.action {
             HeadAction::Proceed => default_policy,
             HeadAction::ProceedWith(p) => p,
@@ -299,6 +307,20 @@ impl<F: Family> Exchange<F> {
                 }
                 // The upgrade request carries no body: a declared one is 413.
                 upgrade = Some(target);
+                BodyPolicy::Buffer { max: 0 }
+            }
+            HeadAction::UpgradeLater(target) => {
+                if let Some(e) = decision.upgrade_refused {
+                    return Admission::Refuse {
+                        kind: e.kind,
+                        status: e.status,
+                        retry_after: None,
+                        end: RequestEnd::Refused(e.kind),
+                        reason: EndReason::Refused,
+                        keep: false,
+                    };
+                }
+                later = Some(target);
                 BodyPolicy::Buffer { max: 0 }
             }
             HeadAction::Refuse {
@@ -385,9 +407,10 @@ impl<F: Family> Exchange<F> {
         if let Some(r) = self.request.as_mut() {
             r.policy = policy;
         }
-        match upgrade {
-            Some(target) => Admission::Upgrade(target),
-            None => Admission::Proceed(policy),
+        match (upgrade, later) {
+            (Some(target), _) => Admission::Upgrade(target),
+            (None, Some(target)) => Admission::UpgradeLater(target),
+            (None, None) => Admission::Proceed(policy),
         }
     }
 

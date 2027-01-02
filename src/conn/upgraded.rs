@@ -475,6 +475,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             env: ex!(self).env.clone(),
             protocol: "websocket",
             subprotocol: link.subprotocol,
+            named: link.subprotocol_name.clone(),
         };
         let catch = shared.catch_panics;
         if catch {

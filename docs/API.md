@@ -1400,6 +1400,7 @@ pub enum HeadAction {
     ProceedWith(BodyPolicy),
     Refuse { status: u16, retry_after: Option<Duration> },
     Upgrade(UpgradeTarget),                           // P1, 0.6.0
+    UpgradeLater(UpgradeTarget),                      // 0.12.16: checked now, switched by the reply
 }
 impl HeadAction {
     pub const fn refuse(status: u16) -> Self;         // Refuse { status, retry_after: None }
@@ -1481,6 +1482,8 @@ impl Reply<HttpFamily> {
     pub fn retry_after(&mut self, after: Duration) -> &mut Self;
     pub fn stream(&mut self) -> ReplyStream<'_>;                                 // P2, 0.5.0
     pub fn stream_sized(&mut self, len: u64) -> ReplyStream<'_>;                 // P2, 0.10.0: content-length, parts add up to len
+    pub fn upgrade(&mut self);                                                   // 0.12.16: switch, after HeadAction::UpgradeLater
+    pub fn upgrade_subprotocol(&mut self, name: &str);                           // 0.12.16: the same, naming one the client offered
 }
 impl fmt::Debug for Reply<HttpFamily>;                                           // set-cookie and credential values redacted
 
@@ -1579,6 +1582,8 @@ A streamed reply defers part by part (0.12.4): in the call for a part, `reply.de
 | Grade | Tier | Version | Cost |
 |---|---|---|---|
 | P0 | 3 | `0.3.0` (blocking driver), `0.5.0` (reactor) | one queue post and one wake, about 1-5 µs from `complete` to the reply being written [est.]; no allocation (the reply moves through a per-connection slot reused across requests) |
+
+A reply handed over before `reply_timeout` passes goes out even if the deadline is handled before the wake that `complete` queued (0.12.16; before, such a reply could be dropped for the 503 although `complete` had returned `Ok`). So `Ok` means the reply will be sent, unless the client leaves first; `Expired` means it never will.
 
 Errors: `Expired`, `Busy`, as above. A per-worker cap (`Limits::max_deferred_per_worker`) bounds parked requests; past it, a deferral is answered with the busy refusal. The cap holds since 0.8.0: each worker counts its parked requests, and past the cap the token can only expire (before, it sized net-io's completion queue and nothing more).
 
@@ -1693,7 +1698,8 @@ pub struct UpgradedConn { /* the envelope and the protocol switched to */ }
 impl UpgradedConn {
     pub fn envelope(&self) -> &Envelope;
     pub fn protocol(&self) -> &'static str;                       // "websocket"
-    pub fn subprotocol(&self) -> Option<&'static str>;            // what the 101 named
+    pub fn subprotocol(&self) -> Option<&'static str>;            // what the 101 named, when the target named it
+    pub fn subprotocol_name(&self) -> Option<&str>;               // 0.12.16: either way, a name given when switching too
 }
 
 // feature ws
@@ -1752,6 +1758,14 @@ pub enum WsSendError { Full, Closed, Invalid }
 After the switch the target's `WebSocketService` is called on the worker: `opened` once, `message` once per complete message (text validated as UTF-8, fragments joined), `closed` exactly once. Before each message the connection passes the checks a request passes before its service call: the control line (draining or stopping closes with 1001, lockdown or a shed lane with 1013) and `Checkpoint` at `BeforeDispatch` (a denial closes with 1008, a kill aborts), so a session revoked while the socket is open stops at the next message. A connection no message has asked for a whole `ping_interval` is checked on the timer (0.12.15), so a revocation is seen within one `ping_interval` (30 s by default) even where only the server sends; a denial closes with 1008 and a kill aborts, as for a message. Cost: one checkpoint call per quiet connection per interval, none on a connection whose messages already ask. A protocol violation closes with ws-net's code (1002, 1007, 1009); a caught panic (`catch_service_panics`) with 1011. Pings are answered by ws-net. A connection quiet for `ping_interval` is pinged, and one that sends nothing for another interval is closed. A close handshake the service starts waits 5 s for the client's Close. With `catch_service_panics` on or off, a panicking handler still gets `closed` (when `opened` ran), its `WsSender`s close, and the connection leaves the drain registry (0.8.0).
 
 Sends go into ws-net's output and leave when the call returns. Output is bounded: past `max_pending_output` a send returns `WsSendError::Full`, and the connection stops reading until the client takes what is queued, so a client that does not read holds back its own input, not the server's memory.
+
+**An upgrade decided after `call`** (0.12.16, `HeadAction::UpgradeLater(target)`): for a service that may switch only later, such as a proxy that sends the 101 once the server behind it has sent its own. Everything `HeadAction::Upgrade` checks is checked before `call`: the handshake (400, or 500 for an upgrade the request never offered), the target's origin policy (403), admission, the checkpoints, a declared body (413). So a bad handshake never reaches the service, or the server behind it. `call` then runs as for any request, and the reply decides:
+
+- `reply.upgrade()`, or `reply.upgrade_subprotocol(name)` to name a subprotocol the client offered (copied for this connection; one it did not offer is 500), switches to `target`. It works in `call` or through a deferred reply (`token.reply().upgrade()`, then `complete()`, with `CompleteError`'s rules unchanged: `Busy` gives the token back with the upgrade still in it). Right before the switch the control line and the checkpoint (`CheckpointAt::BeforeDispatch`) are asked again, since seconds may have passed since admission: a server draining or stopping answers 503 with `retry-after: 1` (`RequestEnd::Drained`), lockdown or a shed lane 503 (`Shed`), a denial the checkpoint's status (`Denied`), and nothing is switched.
+- Any other reply (a refusal the server behind gave, say) is sent as it is, and over HTTP/1.1 the connection closes after it. While the reply was deferred the connection read nothing, so frames the client may have sent early sit behind the request, and after the answer they could not be told from a next request. Over HTTP/2 only the stream ends.
+- A reply that never comes ends at `reply_timeout` (503, `TimedOut`); a client that resets first ends `PeerGone`, and `complete` then returns `Expired`. A dropped token is the 500 (`Dropped`). `upgrade` on a request that did not ask with `UpgradeLater`, or in a streamed reply, is 500.
+
+How it ended comes to `done`: `Upgraded`, or the refusal's end. A service that holds something for the switch (a proxy's connection to the server behind) lets it go unless `done` says `Upgraded`. Cost: nothing per connection until used (the target is boxed, 8 bytes when absent); per late upgrade one more control-line load and checkpoint call, about 50 ns [est.], and the subprotocol name's copy when one is given.
 
 A drain closes an open WebSocket with 1001: it is woken to send the Close at once, and net-io's drain keeps it open until the client answers or the drain deadline passes (0.11.0; before, the drain waited at most 250 ms for the Close to leave and then closed the connection).
 

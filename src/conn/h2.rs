@@ -90,6 +90,10 @@ mod imp {
         /// The WebSocket the stream carries once it was upgraded.
         #[cfg(feature = "ws")]
         ws: Option<Box<crate::ws::WsLink>>,
+        /// The target of an upgrade decided after `call`
+        /// (`HeadAction::UpgradeLater`), until the reply switches or not.
+        #[cfg(feature = "ws")]
+        late: Option<Box<crate::service::UpgradeTarget>>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -491,6 +495,8 @@ mod imp {
                 websocket,
                 #[cfg(feature = "ws")]
                 ws: None,
+                #[cfg(feature = "ws")]
+                late: None,
             };
             let _ = link.streams.insert(id, st);
             match admission {
@@ -520,6 +526,19 @@ mod imp {
                 Admission::Upgrade(target) => self.h2_ws_switch(io, link, id, target),
                 #[cfg(not(feature = "ws"))]
                 Admission::Upgrade(target) => match target {},
+                // Checked before admission as an extended CONNECT for
+                // `websocket`: no body, so `call` runs now.
+                #[cfg(feature = "ws")]
+                Admission::UpgradeLater(target) => {
+                    if let Some(st) = link.streams.get_mut(&id) {
+                        st.policy = BodyPolicy::Buffer { max: 0 };
+                        st.late = Some(Box::new(target));
+                        st.ex.body.clear();
+                    }
+                    self.h2_dispatch(io, link, id, None);
+                }
+                #[cfg(not(feature = "ws"))]
+                Admission::UpgradeLater(target) => match target {},
                 Admission::Refuse {
                     kind,
                     status,
@@ -1006,6 +1025,34 @@ mod imp {
             outcome: Outcome,
         ) {
             let last = outcome != Outcome::More;
+            let Some(st) = link.streams.get_mut(&id) else {
+                return;
+            };
+            if let Some(subprotocol) = self.shared.family.take_switch(&mut st.ex.reply.parts) {
+                #[cfg(feature = "ws")]
+                return self.h2_late_switch(io, link, id, subprotocol);
+                #[cfg(not(feature = "ws"))]
+                {
+                    let _ = subprotocol;
+                    self.shared
+                        .observer
+                        .service_error(&st.ex.env, "upgrade on a request that did not ask for one");
+                    return self.h2_refuse(
+                        io,
+                        link,
+                        id,
+                        RefusalKind::Internal,
+                        500,
+                        None,
+                        RequestEnd::Refused(RefusalKind::Internal),
+                    );
+                }
+            }
+            // A reply that does not switch: the stream is an ordinary one now.
+            #[cfg(feature = "ws")]
+            {
+                st.late = None;
+            }
             let Some(st) = link.streams.get(&id) else {
                 return;
             };
@@ -1666,6 +1713,12 @@ mod imp {
         /// another stream's deadline from being seen. Allocates nothing when
         /// no stream is late.
         fn h2_expire<I: Io>(&mut self, io: &mut I, link: &mut H2Link<F>) {
+            // Replies handed over before their deadline go out first: their
+            // `complete` returned Ok, and the wake may only be queued behind
+            // this timer (0.12.16).
+            while let Some((id, generation)) = Self::h2_arrived(link) {
+                self.h2_take_completion(io, link, id, generation);
+            }
             let now = io.now();
             let late: Vec<(u32, Phase2)> = link
                 .streams

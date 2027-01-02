@@ -13,6 +13,25 @@
 
 ---
 
+## [0.12.16] - 2027-01-02
+
+### Added
+- `HeadAction::UpgradeLater(target)`: an upgrade decided after `call`, for
+  a proxy that may switch only once the server behind it has. Every check
+  `Upgrade` makes runs before `call`; then `HttpReply::upgrade` (or
+  `upgrade_subprotocol`, naming a subprotocol the client offered)
+  switches, from `call` or through a deferred reply's token, after the
+  control line and the checkpoint are asked again. Any other reply is sent
+  as it is, and over HTTP/1.1 the connection closes after it. Works over
+  HTTP/1.1 and HTTP/2.
+- `UpgradedConn::subprotocol_name`, which also reports a subprotocol named
+  when switching.
+
+### Fixed
+- A deferred reply handed over just before `reply_timeout` is sent.
+  Before, when the deadline was handled ahead of the reply's wake, the
+  client got the 503 although `complete` had returned `Ok`.
+
 ## [0.12.15] - 2027-01-02
 
 ### Fixed
@@ -1259,7 +1278,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.15...HEAD
+[Unreleased]: https://github.com/jamesgober/serve-net/compare/v0.12.16...HEAD
+[0.12.16]: https://github.com/jamesgober/serve-net/compare/v0.12.15...v0.12.16
 [0.12.15]: https://github.com/jamesgober/serve-net/compare/v0.12.14...v0.12.15
 [0.12.14]: https://github.com/jamesgober/serve-net/compare/v0.12.13...v0.12.14
 [0.12.13]: https://github.com/jamesgober/serve-net/compare/v0.12.12...v0.12.13

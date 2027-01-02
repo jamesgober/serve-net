@@ -539,6 +539,10 @@ pub(crate) struct Conn<F: Family, S: Service<F>, H: Hooks> {
     /// Boxed: a connection that never upgrades keeps 8 bytes, not the
     /// target's 104 (D-076, NFR-3).
     upgrade: Option<Box<UpgradeTarget>>,
+    /// The target of an upgrade decided after `call`
+    /// (`HeadAction::UpgradeLater`); while it is set, a reply that does not
+    /// switch closes the connection after it. Boxed as `upgrade` is.
+    upgrade_later: Option<Box<UpgradeTarget>>,
     /// The WebSocket after a switch.
     #[cfg(feature = "ws")]
     ws: Option<Box<crate::ws::WsLink>>,
@@ -646,6 +650,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             proxy_facts: None,
             tls: None,
             upgrade: None,
+            upgrade_later: None,
             #[cfg(feature = "ws")]
             ws: None,
             #[cfg(feature = "h2")]
@@ -1015,7 +1020,14 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     /// A deadline passed.
     pub(crate) fn on_timeout<I: Io>(&mut self, io: &mut I, which: Timeout) -> Step {
         match (which, self.state) {
-            (Timeout::Park, State::Parked { .. }) => {
+            (Timeout::Park, State::Parked { generation, until }) => {
+                // A reply handed over before the deadline goes out: its
+                // `complete` returned Ok, and the wake may only be queued
+                // behind this timer (0.12.16).
+                let step = self.take_reply(io, generation, until);
+                if !matches!(step, Step::Park { .. }) {
+                    return self.resume(io, step);
+                }
                 self.cancel_deferred();
                 if self.body_open {
                     self.drop_rest_of_body();
@@ -1605,6 +1617,10 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
                 self.upgrade = Some(Box::new(target));
                 BodyPolicy::Buffer { max: 0 }
             }
+            Admission::UpgradeLater(target) => {
+                self.upgrade_later = Some(Box::new(target));
+                BodyPolicy::Buffer { max: 0 }
+            }
             Admission::Refuse {
                 kind,
                 status,
@@ -1917,6 +1933,25 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
             self.state = State::Writing;
             return self.respond(io, outcome);
         }
+        if self
+            .shared
+            .family
+            .take_switch(&mut ex!(self).reply.parts)
+            .is_some()
+        {
+            // A streamed reply cannot switch: its head is a reply's.
+            self.shared
+                .observer
+                .service_error(&ex!(self).env, "upgrade in a streamed reply");
+            self.end = Some(EndReason::Refused);
+            return self.refuse(
+                io,
+                RefusalKind::Internal,
+                500,
+                None,
+                RequestEnd::Refused(RefusalKind::Internal),
+            );
+        }
         let shared = Arc::clone(&self.shared);
         match shared
             .checkpoint
@@ -1972,6 +2007,9 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
 
     /// Encodes and hands over the reply.
     fn respond<I: Io>(&mut self, io: &mut I, outcome: Outcome) -> Step {
+        if let Some(subprotocol) = self.shared.family.take_switch(&mut ex!(self).reply.parts) {
+            return self.late_switch(io, subprotocol);
+        }
         let control = self.checkpoint();
         // A borrow, not a clone: every connection shares this `Arc`, and its
         // count is one cache line for all workers.
@@ -2007,8 +2045,12 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
         } else {
             None
         });
+        // A late upgrade answered without switching closes: early frames the
+        // client may have sent sit unread behind the request and could not
+        // be told from a next request (0.12.16).
         let mut close = !k.on
             || outcome == Outcome::Close
+            || self.upgrade_later.is_some()
             || u64::from(self.seq) >= u64::from(k.max_requests)
             || now.saturating_duration_since(self.accepted_at) >= k.max_age
             || io.draining()
@@ -2147,6 +2189,70 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     }
 
     /// Writes a refusal for the current request (which reached `head`) and closes.
+    /// A reply that switches protocols (`HttpReply::upgrade`): only after
+    /// `HeadAction::UpgradeLater`, and only once the control line and the
+    /// checkpoint pass again, since seconds may have gone by since
+    /// admission. Then the switch, with its own handshake checks.
+    fn late_switch<I: Io>(&mut self, io: &mut I, subprotocol: Option<Box<str>>) -> Step {
+        let Some(target) = self.upgrade_later.take() else {
+            self.shared.observer.service_error(
+                &ex!(self).env,
+                "upgrade on a request that did not ask for one with UpgradeLater",
+            );
+            self.end = Some(EndReason::Refused);
+            return self.refuse(
+                io,
+                RefusalKind::Internal,
+                500,
+                None,
+                RequestEnd::Refused(RefusalKind::Internal),
+            );
+        };
+        let critical = self
+            .tables
+            .profiles
+            .compiled(self.facts.profile)
+            .is_some_and(|c| c.profile.critical);
+        let retry = Some(Duration::from_secs(1));
+        match self.checkpoint() {
+            ControlState::Draining | ControlState::Stopping => {
+                self.end = Some(EndReason::Drained);
+                return self.refuse(io, RefusalKind::Draining, 503, retry, RequestEnd::Drained);
+            }
+            ControlState::Lockdown if !critical => {
+                self.end = Some(EndReason::Shed);
+                return self.refuse(io, RefusalKind::Busy, 503, retry, RequestEnd::Shed);
+            }
+            ControlState::Shed { from_lane } if ex!(self).env.lane >= from_lane => {
+                self.end = Some(EndReason::Shed);
+                return self.refuse(io, RefusalKind::Busy, 503, retry, RequestEnd::Shed);
+            }
+            _ => {}
+        }
+        match self
+            .shared
+            .checkpoint
+            .check(&ex!(self).env, CheckpointAt::BeforeDispatch)
+        {
+            Verdict::Pass => {}
+            Verdict::Deny { status } => {
+                self.end = Some(EndReason::Denied);
+                return self.refuse(io, RefusalKind::Denied, status, None, RequestEnd::Denied);
+            }
+            Verdict::Kill => return self.kill(),
+        }
+        #[cfg(feature = "ws")]
+        let target = {
+            let mut target = target;
+            let UpgradeTarget::WebSocket(ws) = &mut *target;
+            ws.late_subprotocol = subprotocol;
+            target
+        };
+        #[cfg(not(feature = "ws"))]
+        let _ = subprotocol;
+        self.switch(io, *target)
+    }
+
     fn refuse<I: Io>(
         &mut self,
         io: &mut I,
@@ -2262,6 +2368,7 @@ impl<F: Family, S: Service<F>, H: Hooks> Conn<F, S, H> {
     /// Ends the current request: `done`, the observer, and admission release, once.
     fn finish_request(&mut self, end: RequestEnd) {
         self.upgrade = None;
+        self.upgrade_later = None;
         if !self.in_request() {
             return;
         }

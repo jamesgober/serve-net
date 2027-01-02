@@ -677,6 +677,39 @@ fn test_deferred_deadline_refusal_and_late_complete_expired() {
     ));
 }
 
+/// A reply handed over before the deadline whose wake is still queued when
+/// the deadline fires goes out: `complete` said Ok, so the client gets it,
+/// not the 503 (0.12.16).
+#[test]
+fn test_reply_handed_over_before_the_deadline_is_sent() {
+    let (shared, _) = shared(
+        Later(Mutex::new(None)),
+        Profile::new(ProfileId(0)),
+        None,
+        Scheme::Http,
+    );
+    let mut io = SimIo::new(Instant::now());
+    let mut c = Conn::new(
+        shared.clone(),
+        0,
+        io.connection,
+        ClientInfo::direct("127.0.0.1:1".parse().unwrap(), false),
+        io.now,
+        io.worker,
+    );
+    c.on_open(&mut io, false);
+    let _ = c.on_data(&mut io, GET);
+    let mut token = shared.service.0.lock().unwrap().take().unwrap();
+    token.reply().text(200, "in time");
+    assert!(token.complete().is_ok());
+    // The wake stays queued: the deadline comes first.
+    let _ = c.on_timeout(&mut io, Timeout::Park);
+    let r = replies(&io.written);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].status, 200);
+    assert_eq!(r[0].body, b"in time");
+}
+
 #[test]
 fn test_token_dropped_connection_closed_500() {
     let (shared, _) = shared(
