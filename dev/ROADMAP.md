@@ -205,6 +205,7 @@ net-io 0.8 and ws-net 0.10, both re-exported, so a minor version; the beta moves
 - [x] 0.12.0 (2026-12-10): serve-net's own work per request about 119 ns against NFR-1's 150 ns (D-154); an idle connection drops its engine, 528 bytes less per idle connection (D-155); the beta moves to 0.13.0 (D-156).
 
 ## v0.12.x - Patches
+- [x] 0.12.14 (2027-01-02): h2-net 0.3.3; a dropped body past `Discard`'s `max` gives back the connection window only, so its stream's window stays shut until the reply or `reply_timeout` (D-185).
 - [x] 0.12.13 (2027-01-02): net-io 0.8.20: a stalled worker no longer closes healthy connections as idle, and on Windows a moved worker no longer waits behind a busy thread (D-184).
 - [x] 0.12.12 (2027-01-01): `BodyPolicy::Discard` past `max` over HTTP/2 answers through the service and resets the stream with NO_ERROR instead of refusing with 413, giving back the window; no `100 Continue` for a dropped body, which is answered at once (D-183).
 - [x] 0.12.11 (2027-01-01): net-io 0.8.18; a service dials other servers on its own worker through `Bound::server_handle` or `Running::server_handle`, documented with what applies to dialed connections; `max_dialed` comes out of the reactor's default room and `ServeError::DialRoom` refuses one that leaves clients no room (D-182). D-181 corrected: about 1.8 ms per close on a full Windows reactor(1), not a fault; CI skips its steps for changes to `dev/` and Markdown only.

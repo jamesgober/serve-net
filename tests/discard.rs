@@ -182,24 +182,18 @@ mod h2 {
     use serve_net::{EngineChoice, Ingress, Profile, ProfileId, ProxySource, TrustedProxies};
     use std::time::Instant;
 
-    fn eventually(what: &str, mut f: impl FnMut() -> bool) {
-        let until = Instant::now() + WAIT;
-        while !f() {
-            assert!(Instant::now() < until, "{what}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn serve(service: Dropper) -> serve_net::Running {
-        Server::builder()
+    fn serve(service: Dropper, limits: Option<serve_net::Limits>) -> serve_net::Running {
+        let mut builder = Server::builder()
             .listener(
                 ListenerSpec::tcp("edge", "127.0.0.1:0").ingress(Ingress::Proxy(
                     ProxySource::forwarded_for(TrustedProxies::loopback()),
                 )),
             )
-            .profile(Profile::new(ProfileId(0)).engine(EngineChoice::Http1OrH2ByPreface))
-            .serve(service)
-            .unwrap()
+            .profile(Profile::new(ProfileId(0)).engine(EngineChoice::Http1OrH2ByPreface));
+        if let Some(l) = limits {
+            builder = builder.limits(l);
+        }
+        builder.serve(service).unwrap()
     }
 
     /// Sends `total` bytes on `stream` as the server's windows allow, in
@@ -216,17 +210,7 @@ mod h2 {
         let mut left = total;
         let until = Instant::now() + WAIT;
         while left > 0 {
-            let initial = c
-                .settings
-                .iter()
-                .rev()
-                .find(|(id, _)| *id == SettingId::INITIAL_WINDOW_SIZE)
-                .map_or(65_535, |(_, v)| u64::from(*v));
-            let stream_room = (initial + c.granted.get(&stream).copied().unwrap_or(0))
-                .saturating_sub(sent.get(&stream).copied().unwrap_or(0));
-            let conn_room = (65_535 + c.granted.get(&0).copied().unwrap_or(0))
-                .saturating_sub(sent.get(&0).copied().unwrap_or(0));
-            let n = left.min(stream_room).min(conn_room).min(frame.len() as u64);
+            let n = left.min(room(c, sent, stream)).min(frame.len() as u64);
             if n == 0 {
                 if Instant::now() > until || !c.pump() {
                     return false;
@@ -246,7 +230,7 @@ mod h2 {
     #[test]
     fn test_h2_discard_past_max_answers_then_resets() {
         let service = Dropper::default();
-        let server = serve(service.clone());
+        let server = serve(service.clone(), None);
         let mut c = H2c::connect(server.local_addr().unwrap(), &[]);
         c.open(1, "POST", "/drop");
         c.data(1, b"within", false);
@@ -269,46 +253,136 @@ mod h2 {
         let _ = server.drain(Duration::from_secs(2));
     }
 
-    /// While the reply to a dropped body is deferred, the client keeps
-    /// sending: the window of every dropped byte comes back, so a second
-    /// stream's upload on the same connection is never held up. The
-    /// dropped stream sends three times the connection window.
+    /// Sends on `stream` as the windows allow, reading only when they are
+    /// shut, until the stream finishes or no room comes for `stall`.
+    /// Returns what this call sent on the stream.
+    fn send_until_stalled(
+        c: &mut H2c,
+        sent: &mut std::collections::HashMap<u32, u64>,
+        stream: u32,
+        stall: Duration,
+    ) -> u64 {
+        let frame = vec![b'z'; 16 * 1024];
+        let mut here = 0;
+        let mut shut_since: Option<Instant> = None;
+        // A cap, so a window that never shuts ends the loop too.
+        while !c.finished(stream) && here < 8 << 20 {
+            let n = room(c, sent, stream).min(frame.len() as u64);
+            if n == 0 {
+                let since = *shut_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > stall || !c.pump() {
+                    break;
+                }
+                continue;
+            }
+            shut_since = None;
+            c.data(stream, &frame[..n as usize], false);
+            *sent.entry(stream).or_default() += n;
+            *sent.entry(0).or_default() += n;
+            here += n;
+        }
+        here
+    }
+
+    /// What `stream` may send now: the smaller of its window and the
+    /// connection's.
+    fn room(c: &H2c, sent: &std::collections::HashMap<u32, u64>, stream: u32) -> u64 {
+        let stream_room = (initial_window(c) + c.granted.get(&stream).copied().unwrap_or(0))
+            .saturating_sub(sent.get(&stream).copied().unwrap_or(0));
+        let conn_room = (65_535 + c.granted.get(&0).copied().unwrap_or(0))
+            .saturating_sub(sent.get(&0).copied().unwrap_or(0));
+        stream_room.min(conn_room)
+    }
+
+    fn initial_window(c: &H2c) -> u64 {
+        c.settings
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == SettingId::INITIAL_WINDOW_SIZE)
+            .map_or(65_535, |(_, v)| u64::from(*v))
+    }
+
+    /// A client that sends its whole body before it reads: past `max` the
+    /// dropped stream's own window stays shut, so it stops there, while a
+    /// second stream uploads more than the whole connection window through
+    /// the window the dropped bytes gave back. The deferred reply then goes
+    /// out whole and the stream ends with RST_STREAM(NO_ERROR).
     #[test]
-    fn test_h2_discard_gives_back_the_window_for_other_streams() {
+    fn test_h2_discard_client_stops_at_the_stream_window_then_gets_its_reply() {
         let service = Dropper::default();
         let held = Arc::clone(&service.held);
-        let server = serve(service.clone());
+        let limits = serve_net::Limits::default().max_body(4 << 20);
+        let server = serve(service.clone(), Some(limits));
         let mut c = H2c::connect(server.local_addr().unwrap(), &[]);
         let mut sent = std::collections::HashMap::new();
         c.open(1, "POST", "/drop-later");
-        assert!(send_within(&mut c, &mut sent, 1, 64, false));
-        eventually("the dropped request was called", || {
-            !held.lock().unwrap().is_empty()
-        });
+        let first = send_until_stalled(&mut c, &mut sent, 1, Duration::from_millis(300));
+        assert!(!c.finished(1));
         assert!(
-            send_within(&mut c, &mut sent, 1, 3 * 1024 * 1024, false),
-            "the dropped stream's window stayed shut"
+            first <= initial_window(&c),
+            "sent {first} on a stream whose window is {}",
+            initial_window(&c)
         );
-        // A second stream uploads a body through the same connection window.
+        assert!(
+            !held.lock().unwrap().is_empty(),
+            "the service was not called"
+        );
+        // The second stream: 1.5 MiB through a 1 MiB connection window.
         c.open(3, "POST", "/keep");
         assert!(
-            send_within(&mut c, &mut sent, 3, 200 * 1024, true),
+            send_within(&mut c, &mut sent, 3, 1536 * 1024, true),
             "the second stream was held up"
         );
         assert!(c.until(|c| c.finished(3)));
         assert_eq!(c.answers[&3].status, Some(200));
-        assert_eq!(String::from_utf8_lossy(&c.answers[&3].body), "204800");
+        assert_eq!(String::from_utf8_lossy(&c.answers[&3].body), "1572864");
+        // The dropped stream's window never opened meanwhile.
+        assert_eq!(room(&c, &sent, 1), 0);
         assert!(!c.finished(1));
-        // The deferred reply goes out whole, then the reset.
         for mut token in held.lock().unwrap().drain(..) {
             token.reply().text(200, "later");
             assert!(token.complete().is_ok());
         }
         assert!(c.until(|c| c.finished(1) && c.answers[&1].reset.is_some()));
-        assert_eq!(c.answers[&1].status, Some(200));
-        assert_eq!(c.answers[&1].body, b"later");
-        assert_eq!(c.answers[&1].reset, Some(ErrorCode::NO_ERROR));
+        let a = &c.answers[&1];
+        assert_eq!((a.status, a.ended), (Some(200), true));
+        assert_eq!(a.body, b"later");
+        assert_eq!(a.reset, Some(ErrorCode::NO_ERROR));
         assert!(c.goaway.is_none() && !c.closed);
+        let _ = server.drain(Duration::from_secs(2));
+    }
+
+    /// A handler that never replies to a dropped body: the client, stopped
+    /// at the shut stream window, is not left hanging. `reply_timeout`
+    /// answers 503 and the stream is reset with NO_ERROR, and another
+    /// stream is served meanwhile.
+    #[test]
+    fn test_h2_discard_reply_that_never_comes_ends_at_the_time_limit() {
+        let service = Dropper::default();
+        let held = Arc::clone(&service.held);
+        let limits = serve_net::Limits::default().reply_timeout(Duration::from_millis(800));
+        let server = serve(service.clone(), Some(limits));
+        let mut c = H2c::connect(server.local_addr().unwrap(), &[]);
+        let mut sent = std::collections::HashMap::new();
+        let started = Instant::now();
+        c.open(1, "POST", "/drop-later");
+        let first = send_until_stalled(&mut c, &mut sent, 1, Duration::from_millis(200));
+        assert!(first <= initial_window(&c), "{first}");
+        c.request(3, "GET", "/after");
+        assert!(c.until(|c| c.finished(3)));
+        assert_eq!(c.answers[&3].status, Some(200));
+        assert!(
+            !c.finished(1),
+            "the time limit came before the other stream"
+        );
+        assert!(c.until_within(Duration::from_secs(5), |c| c.finished(1)
+            && c.answers[&1].reset.is_some()));
+        assert!(started.elapsed() >= Duration::from_millis(800));
+        let a = &c.answers[&1];
+        assert_eq!(a.status, Some(503));
+        assert_eq!(a.reset, Some(ErrorCode::NO_ERROR));
+        assert!(c.goaway.is_none() && !c.closed);
+        drop(held.lock().unwrap().drain(..));
         let _ = server.drain(Duration::from_secs(2));
     }
 }
